@@ -42,7 +42,8 @@ class TransferEngine(
     private val deviceId: String,
     private var deviceName: String,
     private val onEvent: (String, Map<String, Any?>) -> Unit,
-    private val onTransferStateActive: (Boolean) -> Unit
+    private val onTransferStateActive: (Boolean) -> Unit,
+    private val isPeerConnected: (String, String?) -> Boolean = { _, _ -> false }
 ) {
     private val executor = Executors.newCachedThreadPool()
     private val isRunning = AtomicBoolean(false)
@@ -71,6 +72,14 @@ class TransferEngine(
     fun setAutoAccept(enabled: Boolean) {
         autoAccept = enabled
         prefs.edit().putBoolean(BeamProtocol.KEY_AUTO_ACCEPT, enabled).apply()
+    }
+
+    fun hasHistoryWithIp(ip: String): Boolean {
+        val normalized = BeamProtocol.normalizeIp(ip)
+        if (normalized.isEmpty() || normalized == "0.0.0.0") return false
+        return synchronized(historyLock) {
+            history.any { BeamProtocol.normalizeIp(it.peerIp) == normalized }
+        }
     }
 
     fun isAutoAccept(): Boolean = autoAccept
@@ -639,6 +648,7 @@ class TransferEngine(
 
             onTransferStateActive(true)
             batchId = manifest.optString("batchId", batchId)
+            val senderId = manifest.optString("senderId", "").trim().ifEmpty { null }
             senderName = manifest.optString("senderName", senderName)
             val totalBytes = manifest.optLong("totalBytes", 0L)
             val itemsJson = manifest.optJSONArray("items") ?: JSONArray()
@@ -662,7 +672,7 @@ class TransferEngine(
             cancelFlags[batchId] = cancelFlag
             activeSockets[batchId] = client
 
-            val accepted = if (autoAccept) {
+            val accepted = if (autoAccept || isPeerConnected(senderIp, senderId)) {
                 true
             } else {
                 val approval = PendingApproval()

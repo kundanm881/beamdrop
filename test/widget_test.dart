@@ -434,5 +434,60 @@ void main() {
       controller.typingByPeer[peer.ip] = false;
       await tester.pump();
     });
+
+    testWidgets('shows file and APK bubbles inline in chat and attach grid',
+        (WidgetTester tester) async {
+      final controller = AppController();
+      await tester.pumpWidget(BeamDropApp(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      const peer = PeerDevice(
+        id: 'p1',
+        name: 'Pixel 9',
+        ip: '192.168.1.42',
+        port: 45454,
+        transport: 'lan',
+        status: 'connected',
+      );
+      controller.peers.add(peer);
+      controller.history.add(
+        const TransferRecord(
+          id: 'r1',
+          batchId: 'b1',
+          direction: 'received',
+          peerName: 'Pixel 9',
+          peerIp: '192.168.1.42',
+          itemName: 'Notes_2.1.apk',
+          kind: 'app',
+          size: 4 * 1024 * 1024,
+          mimeType: 'application/vnd.android.package-archive',
+          savedPath: '/storage/emulated/0/Download/BeamDrop/Notes_2.1.apk',
+          status: 'completed',
+          sha256: 'abc',
+          verified: true,
+          timestampMs: 1700000005000,
+        ),
+      );
+
+      await tester.scrollUntilVisible(
+        find.text('Chat'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
+      await tester.tap(find.text('Chat'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Notes_2.1.apk'), findsOneWidget);
+      expect(find.text('Install'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Attach files or apps'));
+      await tester.pumpAndSettle();
+      expect(find.text('Document'), findsOneWidget);
+      expect(find.text('Gallery'), findsOneWidget);
+      expect(find.text('Audio'), findsOneWidget);
+      expect(find.text('Apps'), findsOneWidget);
+    });
   });
 }

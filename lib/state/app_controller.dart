@@ -305,6 +305,27 @@ class AppController extends GetxController {
     }
   }
 
+  Future<void> updateProfile({
+    required String name,
+    required String bio,
+    required String avatar,
+    required int color,
+  }) async {
+    final trimmedName = name.trim();
+    if (trimmedName.isEmpty) return;
+    try {
+      deviceInfo.value = await _bridge.updateProfile(
+        name: trimmedName,
+        bio: bio.trim(),
+        avatar: avatar,
+        color: color,
+      );
+      _showNotice('Profile updated');
+    } catch (e) {
+      _showNotice('Could not update profile: $e', isError: true);
+    }
+  }
+
   Future<void> setAutoAccept(bool value) async {
     try {
       autoAccept.value = await _bridge.setAutoAccept(value);
@@ -629,6 +650,67 @@ class AppController extends GetxController {
   List<ChatMessage> messagesForPeer(String peerIp) =>
       chatMessagesByPeer[peerIp] ?? const [];
 
+  List<ChatTimelineItem> timelineForPeer(String peerIp) {
+    final items = <ChatTimelineItem>[];
+    for (final msg in chatMessagesByPeer[peerIp] ?? const <ChatMessage>[]) {
+      items.add(ChatTimelineItem.message(msg));
+    }
+    for (final record in history) {
+      if (record.peerIp == peerIp) {
+        items.add(ChatTimelineItem.transfer(record));
+      }
+    }
+    items.sort((a, b) => a.timestampMs.compareTo(b.timestampMs));
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    for (final active in activeTransfers.values) {
+      if (!active.isFinished && active.peerIp == peerIp) {
+        items.add(ChatTimelineItem.active(active, nowMs));
+      }
+    }
+    return items;
+  }
+
+  /// Returns the latest activity timestamp and preview text for a peer thread
+  /// (combining both text messages and file/app transfers).
+  ({int timestampMs, String preview, ChatMessage? lastMessage, bool isTransfer})
+      lastActivityForPeer(String peerIp) {
+    final msgs = chatMessagesByPeer[peerIp];
+    final lastMsg = (msgs != null && msgs.isNotEmpty) ? msgs.last : null;
+    TransferRecord? lastRec;
+    for (final r in history) {
+      if (r.peerIp == peerIp) {
+        if (lastRec == null || r.timestampMs > lastRec.timestampMs) {
+          lastRec = r;
+        }
+      }
+    }
+
+    if (lastMsg == null && lastRec == null) {
+      return (timestampMs: 0, preview: '', lastMessage: null, isTransfer: false);
+    }
+    if (lastRec != null &&
+        (lastMsg == null || lastRec.timestampMs >= lastMsg.timestampMs)) {
+      final prefix = lastRec.direction == 'sent' ? 'Sent ' : 'Received ';
+      final isApp = lastRec.kind == 'app' ||
+          lastRec.itemName.toLowerCase().endsWith('.apk') ||
+          lastRec.itemName.toLowerCase().endsWith('.apks');
+      final tag = isApp ? 'App' : 'File';
+      return (
+        timestampMs: lastRec.timestampMs,
+        preview: '$prefix$tag · ${lastRec.itemName}',
+        lastMessage: null,
+        isTransfer: true,
+      );
+    }
+    return (
+      timestampMs: lastMsg!.timestampMs,
+      preview: lastMsg.text,
+      lastMessage: lastMsg,
+      isTransfer: false,
+    );
+  }
+
   int unreadChatCountFor(String peerIp) => chatUnreadByPeer[peerIp] ?? 0;
 
   int get totalUnreadChats =>
@@ -660,12 +742,25 @@ class AppController extends GetxController {
         );
       }
     }
+    for (final r in history) {
+      if (r.peerIp.isNotEmpty && r.peerIp != '0.0.0.0') {
+        merged.putIfAbsent(
+          r.peerIp,
+          () => PeerDevice(
+            id: 'chat_${r.peerIp}',
+            name: r.peerName,
+            ip: r.peerIp,
+            port: 45454,
+            transport: 'lan',
+            status: 'connected',
+          ),
+        );
+      }
+    }
     final list = merged.values.toList();
     list.sort((a, b) {
-      final aMsgs = chatMessagesByPeer[a.ip];
-      final bMsgs = chatMessagesByPeer[b.ip];
-      final aTs = (aMsgs != null && aMsgs.isNotEmpty) ? aMsgs.last.timestampMs : 0;
-      final bTs = (bMsgs != null && bMsgs.isNotEmpty) ? bMsgs.last.timestampMs : 0;
+      final aTs = lastActivityForPeer(a.ip).timestampMs;
+      final bTs = lastActivityForPeer(b.ip).timestampMs;
       if (aTs != bTs) return bTs.compareTo(aTs);
       final aUnread = unreadChatCountFor(a.ip);
       final bUnread = unreadChatCountFor(b.ip);

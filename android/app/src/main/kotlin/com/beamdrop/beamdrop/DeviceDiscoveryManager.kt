@@ -967,6 +967,26 @@ class DeviceDiscoveryManager(
             .map { it.toMap() }
     }
 
+    fun isConnectedPeer(ip: String, peerId: String? = null): Boolean {
+        val normalizedIp = BeamProtocol.normalizeIp(ip)
+        val hasIp = normalizedIp.isNotEmpty() && normalizedIp != "0.0.0.0"
+        val hasId = !peerId.isNullOrBlank()
+        if (!hasIp && !hasId) return false
+
+        val connectedP2p = currentP2pInfo["connected"] == true
+        val goIp = BeamProtocol.normalizeIp(currentP2pInfo["groupOwnerAddress"] as? String)
+        if (connectedP2p && hasIp && goIp == normalizedIp) return true
+
+        val matches: (PeerDevice) -> Boolean = { peer ->
+            val peerIp = BeamProtocol.normalizeIp(peer.ip)
+            (hasIp && peerIp.isNotEmpty() && peerIp == normalizedIp) ||
+                (hasId && peer.id == peerId)
+        }
+        return manualPeers.values.any(matches) ||
+            lanPeers.values.any(matches) ||
+            p2pPeers.values.any { it.status == "connected" && matches(it) }
+    }
+
     fun getWifiDirectState(): Map<String, Any?> = currentP2pInfo
 
     fun buildConnectionUri(): String {

@@ -63,6 +63,18 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     }
         private set
 
+    @Volatile
+    var profileBio: String = prefs.getString(BeamProtocol.KEY_PROFILE_BIO, "") ?: ""
+        private set
+
+    @Volatile
+    var profileAvatar: String = prefs.getString(BeamProtocol.KEY_PROFILE_AVATAR, "person") ?: "person"
+        private set
+
+    @Volatile
+    var profileColor: Int = prefs.getInt(BeamProtocol.KEY_PROFILE_COLOR, 0xFF0E7490.toInt())
+        private set
+
     val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
     val discoveryManager: DeviceDiscoveryManager
@@ -73,6 +85,8 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
 
     @Volatile
     var activeChatPeerIp: String? = null
+
+    private val connectedChatPeerIps = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var uiEventListener: ((String, Map<String, Any?>) -> Unit)? = null
@@ -100,9 +114,26 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
             deviceId = deviceId,
             deviceName = deviceName,
             onEvent = ::dispatchEvent,
-            onTransferStateActive = ::setTransferLocksActive
+            onTransferStateActive = ::setTransferLocksActive,
+            isPeerConnected = ::isKnownConnectedPeer
         )
         ensureServerStarted()
+    }
+
+    fun markChatPeerConnected(ip: String) {
+        val normalized = BeamProtocol.normalizeIp(ip)
+        if (normalized.isNotEmpty() && normalized != "0.0.0.0") {
+            connectedChatPeerIps.add(normalized)
+        }
+    }
+
+    private fun isKnownConnectedPeer(ip: String, peerId: String?): Boolean {
+        val normalized = BeamProtocol.normalizeIp(ip)
+        if (normalized.isEmpty() || normalized == "0.0.0.0") return false
+        return activeChatPeerIp == normalized ||
+            connectedChatPeerIps.contains(normalized) ||
+            discoveryManager.isConnectedPeer(normalized, peerId) ||
+            transferEngine.hasHistoryWithIp(normalized)
     }
 
     fun isBackgroundEnabled(): Boolean =
@@ -134,6 +165,37 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         return updated
     }
 
+    fun updateProfile(
+        rawName: String?,
+        rawBio: String?,
+        rawAvatar: String?,
+        rawColor: Int?
+    ) {
+        val editor = prefs.edit()
+        if (!rawName.isNullOrBlank()) {
+            val updatedName = rawName.trim().take(36)
+            deviceName = updatedName
+            editor.putString(BeamProtocol.KEY_DEVICE_NAME, updatedName)
+            discoveryManager.updateDeviceName(updatedName)
+            transferEngine.updateDeviceName(updatedName)
+        }
+        if (rawBio != null) {
+            val updatedBio = rawBio.trim().take(60)
+            profileBio = updatedBio
+            editor.putString(BeamProtocol.KEY_PROFILE_BIO, updatedBio)
+        }
+        if (!rawAvatar.isNullOrBlank()) {
+            val updatedAvatar = rawAvatar.trim().take(32)
+            profileAvatar = updatedAvatar
+            editor.putString(BeamProtocol.KEY_PROFILE_AVATAR, updatedAvatar)
+        }
+        if (rawColor != null) {
+            profileColor = rawColor
+            editor.putInt(BeamProtocol.KEY_PROFILE_COLOR, rawColor)
+        }
+        editor.apply()
+    }
+
     fun attachUiListener(listener: ((String, Map<String, Any?>) -> Unit)?) {
         uiEventListener = listener
     }
@@ -153,6 +215,9 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     fun dispatchEvent(type: String, payload: Map<String, Any?>) {
         if (type == "chatMessage") {
             val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
+            if (peerIp.isNotEmpty() && peerIp != "0.0.0.0") {
+                connectedChatPeerIps.add(peerIp)
+            }
             val peerName = (payload["peerName"] as? String) ?: peerIp
             val peerPort =
                 (payload["peerPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT

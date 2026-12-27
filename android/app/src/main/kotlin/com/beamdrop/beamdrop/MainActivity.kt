@@ -118,6 +118,18 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+            "updateProfile" -> {
+                val name = call.argument<String>("name")
+                val bio = call.argument<String>("bio")
+                val avatar = call.argument<String>("avatar")
+                val color = (call.argument<Number>("color"))?.toInt()
+                runtime.updateProfile(name, bio, avatar, color)
+                backgroundExecutor.execute {
+                    val info = buildDeviceInfoMap()
+                    runOnUiThread { result.success(info) }
+                }
+            }
+
             "getPermissions" -> result.success(permissionManager.getStatusMap())
 
             "requestPermissions" -> {
@@ -254,6 +266,7 @@ class MainActivity : FlutterActivity() {
                 val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
                 val messageId = call.argument<String>("messageId") ?: UUID.randomUUID().toString()
                 val text = call.argument<String>("text") ?: ""
+                runtime.markChatPeerConnected(ip)
                 transferEngine.sendChatMessage(ip, port, messageId, text) { ok, status, err ->
                     runOnUiThread {
                         result.success(mapOf("ok" to ok, "status" to status, "error" to err))
@@ -346,6 +359,9 @@ class MainActivity : FlutterActivity() {
         return mapOf(
             "id" to runtime.deviceId,
             "name" to runtime.deviceName,
+            "profileBio" to runtime.profileBio,
+            "profileAvatar" to runtime.profileAvatar,
+            "profileColor" to runtime.profileColor,
             "port" to transferEngine.listeningPort,
             "primaryIp" to BeamProtocol.primaryIp(),
             "addresses" to BeamProtocol.getLocalIpv4Addresses(),

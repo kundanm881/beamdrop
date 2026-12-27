@@ -188,30 +188,19 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
-          Obx(() {
-            TransferProgress? active;
-            for (final t in _controller.activeTransfers.values) {
-              if (!t.isFinished && t.peerIp == peer.ip) {
-                active = t;
-                break;
-              }
-            }
-            if (active == null) return const SizedBox.shrink();
-            return _buildActiveTransferStrip(context, active);
-          }),
           Expanded(
             child: Obx(() {
-              final messages = _controller.messagesForPeer(peer.ip);
+              final timeline = _controller.timelineForPeer(peer.ip);
               final typing = _controller.isPeerTyping(peer.ip);
 
-              if (messages.length != _lastMessageCount ||
+              if (timeline.length != _lastMessageCount ||
                   typing != _lastTypingVisible) {
-                _lastMessageCount = messages.length;
+                _lastMessageCount = timeline.length;
                 _lastTypingVisible = typing;
                 _scrollToBottom();
               }
 
-              if (messages.isEmpty && !typing) {
+              if (timeline.isEmpty && !typing) {
                 return Center(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 32),
@@ -244,7 +233,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Messages are sent directly over your local Wi-Fi or Wi-Fi Direct connection — no internet required.',
+                          'Send messages, files, photos, or apps directly over local Wi-Fi or Wi-Fi Direct — no internet required.',
                           textAlign: TextAlign.center,
                           style:
                               Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -257,20 +246,31 @@ class _ChatScreenState extends State<ChatScreen> {
                 );
               }
 
-              final lastSentIndex = messages.lastIndexWhere((m) => m.isSent);
+              final lastSentIndex = timeline.lastIndexWhere(
+                (item) => item.message?.isSent == true,
+              );
 
               return ListView.builder(
                 controller: _scrollController,
                 padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-                itemCount: messages.length + (typing ? 1 : 0),
+                itemCount: timeline.length + (typing ? 1 : 0),
                 itemBuilder: (context, index) {
-                  if (typing && index == messages.length) {
+                  if (typing && index == timeline.length) {
                     return _TypingBubble(peerName: peer.name);
                   }
-                  final msg = messages[index];
+                  final item = timeline[index];
+                  if (item.activeTransfer != null) {
+                    return _buildActiveTransferBubble(
+                      context,
+                      item.activeTransfer!,
+                    );
+                  }
+                  if (item.transfer != null) {
+                    return _buildTransferBubble(context, item.transfer!);
+                  }
                   return _buildMessageBubble(
                     context,
-                    msg,
+                    item.message!,
                     showStatusLabel: index == lastSentIndex,
                   );
                 },
@@ -344,70 +344,287 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _buildActiveTransferStrip(
+  String _fileTypeLabel(String kind, String name) {
+    if (kind == 'app' || name.toLowerCase().endsWith('.apk')) return 'APK';
+    if (name.toLowerCase().endsWith('.apks')) return 'APKS';
+    final dot = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) {
+      return name.substring(dot + 1).toUpperCase().substring(
+            0,
+            (name.length - dot - 1).clamp(1, 5),
+          );
+    }
+    return 'FILE';
+  }
+
+  Widget _buildTransferBubble(BuildContext context, TransferRecord record) {
+    final scheme = Theme.of(context).colorScheme;
+    final isSent = record.direction == 'sent';
+    final isFailed = record.status == 'failed' ||
+        record.status == 'declined' ||
+        record.status == 'cancelled';
+    final isApk = isInstallableApk(record.kind, record.mimeType, record.itemName);
+    final accent = accentForItem(
+      record.kind,
+      record.mimeType,
+      record.itemName,
+      scheme,
+    );
+    final bubbleColor = isSent
+        ? (isFailed ? scheme.errorContainer : scheme.primary)
+        : scheme.surfaceContainerHighest;
+    final innerColor = isSent
+        ? (isFailed
+            ? scheme.surface.withValues(alpha: 0.45)
+            : Colors.black.withValues(alpha: 0.16))
+        : scheme.surface.withValues(alpha: 0.72);
+    final textColor = isSent
+        ? (isFailed ? scheme.onErrorContainer : scheme.onPrimary)
+        : scheme.onSurface;
+    final metaColor = isSent
+        ? (isFailed
+            ? scheme.onErrorContainer.withValues(alpha: 0.85)
+            : scheme.onPrimary.withValues(alpha: 0.8))
+        : scheme.onSurfaceVariant;
+    final canOpen = !isFailed &&
+        record.savedPath != null &&
+        record.savedPath!.isNotEmpty;
+
+    return Align(
+      alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: MediaQuery.of(context).size.width * 0.78,
+        ),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: bubbleColor,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(18),
+              topRight: const Radius.circular(18),
+              bottomLeft: Radius.circular(isSent ? 18 : 4),
+              bottomRight: Radius.circular(isSent ? 4 : 18),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment:
+                isSent ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+            children: [
+              Material(
+                color: innerColor,
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: canOpen
+                      ? () => unawaited(_controller.openHistoryRecord(record))
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            color: isSent
+                                ? Colors.white.withValues(alpha: 0.18)
+                                : accent.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(
+                            iconForItem(
+                              record.kind,
+                              record.mimeType,
+                              record.itemName,
+                            ),
+                            color: isSent ? textColor : accent,
+                            size: 22,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                record.itemName,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: textColor,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${formatBytes(record.size)} · ${_fileTypeLabel(record.kind, record.itemName)}'
+                                '${record.verified ? ' · Verified' : ''}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: metaColor,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (canOpen) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isSent
+                                  ? Colors.white.withValues(alpha: 0.22)
+                                  : scheme.primary.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Text(
+                              isApk ? 'Install' : 'Open',
+                              style: TextStyle(
+                                color: isSent ? textColor : scheme.primary,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 4, 6, 1),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      isFailed
+                          ? '${record.status[0].toUpperCase()}${record.status.substring(1)}'
+                          : _formatClock(record.timestampMs),
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w500,
+                        color: metaColor,
+                      ),
+                    ),
+                    if (isSent) ...[
+                      const SizedBox(width: 4),
+                      Icon(
+                        isFailed
+                            ? Icons.error_outline_rounded
+                            : (record.verified
+                                ? Icons.done_all_rounded
+                                : Icons.done_rounded),
+                        size: 13,
+                        color: metaColor,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActiveTransferBubble(
     BuildContext context,
     TransferProgress active,
   ) {
     final scheme = Theme.of(context).colorScheme;
+    final isSent = active.direction == 'send';
+    final bubbleColor = isSent ? scheme.primary : scheme.surfaceContainerHighest;
+    final textColor = isSent ? scheme.onPrimary : scheme.onSurface;
+    final metaColor = isSent
+        ? scheme.onPrimary.withValues(alpha: 0.82)
+        : scheme.onSurfaceVariant;
     final eta = formatEta(active.etaSeconds);
-    return Container(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-      decoration: BoxDecoration(
-        color: scheme.primaryContainer.withValues(alpha: 0.65),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    final pct = (active.progress * 100).round();
+
+    return Align(
+      alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: MediaQuery.of(context).size.width * 0.78,
+        ),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+          decoration: BoxDecoration(
+            color: bubbleColor,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(18),
+              topRight: const Radius.circular(18),
+              bottomLeft: Radius.circular(isSent ? 18 : 4),
+              bottomRight: Radius.circular(isSent ? 4 : 18),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(
-                active.direction == 'send'
-                    ? Icons.upload_rounded
-                    : Icons.download_rounded,
-                size: 16,
-                color: scheme.primary,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '${active.direction == 'send' ? 'Sending' : 'Receiving'} ${active.itemName}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12,
+              Row(
+                children: [
+                  Icon(
+                    isSent ? Icons.upload_rounded : Icons.download_rounded,
+                    size: 18,
+                    color: textColor,
                   ),
-                ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      active.itemName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: textColor,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Cancel transfer',
+                    onPressed: () => _controller.cancelTransfer(active.batchId),
+                    icon: Icon(Icons.close_rounded, size: 18, color: textColor),
+                  ),
+                ],
               ),
+              const SizedBox(height: 6),
+              LinearProgressIndicator(
+                value: active.totalBytes > 0 ? active.progress : null,
+                backgroundColor: isSent
+                    ? Colors.white.withValues(alpha: 0.25)
+                    : scheme.surface,
+                color: isSent ? Colors.white : scheme.primary,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              const SizedBox(height: 5),
               Text(
-                eta.isEmpty
-                    ? formatSpeed(active.speedBps)
-                    : '${formatSpeed(active.speedBps)} · $eta',
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                tooltip: 'Cancel transfer',
-                onPressed: () => _controller.cancelTransfer(active.batchId),
-                icon: const Icon(Icons.close_rounded, size: 16),
+                '${isSent ? 'Sending' : 'Receiving'} · $pct% · '
+                '${formatSpeed(active.speedBps)}'
+                '${eta.isNotEmpty ? ' · $eta' : ''}',
+                style: TextStyle(color: metaColor, fontSize: 11),
               ),
             ],
           ),
-          const SizedBox(height: 6),
-          LinearProgressIndicator(
-            value: active.totalBytes > 0 ? active.progress : null,
-            borderRadius: BorderRadius.circular(6),
-          ),
-        ],
+        ),
       ),
     );
   }
 
   Future<void> _showAttachSheet(BuildContext context) async {
     final peer = widget.peer;
-    final scheme = Theme.of(context).colorScheme;
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -415,108 +632,121 @@ class _ChatScreenState extends State<ChatScreen> {
         return SafeArea(
           top: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  'Send to ${peer.name}',
+                  'Share with ${peer.name}',
                   style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),
                 ),
-                const SizedBox(height: 12),
-                ListTile(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  leading: CircleAvatar(
-                    backgroundColor: scheme.primaryContainer,
-                    child: Icon(
-                      Icons.insert_drive_file_rounded,
-                      color: scheme.primary,
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    _attachOption(
+                      ctx,
+                      icon: Icons.insert_drive_file_rounded,
+                      label: 'Document',
+                      color: const Color(0xFF4F46E5),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(_controller.pickAndSendFiles(peer));
+                      },
                     ),
-                  ),
-                  title: const Text('Files & Documents'),
-                  subtitle: const Text('Pick any file, PDF, archive, etc.'),
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    unawaited(_controller.pickAndSendFiles(peer));
-                  },
-                ),
-                ListTile(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  leading: CircleAvatar(
-                    backgroundColor:
-                        const Color(0xFF0EA5E9).withValues(alpha: 0.16),
-                    child: const Icon(
-                      Icons.perm_media_rounded,
-                      color: Color(0xFF0EA5E9),
+                    _attachOption(
+                      ctx,
+                      icon: Icons.photo_library_rounded,
+                      label: 'Gallery',
+                      color: const Color(0xFF0EA5E9),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(
+                          _controller.pickAndSendFiles(
+                            peer,
+                            extraMimeTypes: const ['image/*', 'video/*'],
+                          ),
+                        );
+                      },
                     ),
-                  ),
-                  title: const Text('Photos & Videos'),
-                  subtitle: const Text('Images and videos from your device'),
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    unawaited(
-                      _controller.pickAndSendFiles(
-                        peer,
-                        extraMimeTypes: const ['image/*', 'video/*'],
-                      ),
-                    );
-                  },
-                ),
-                ListTile(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  leading: CircleAvatar(
-                    backgroundColor:
-                        const Color(0xFFEC4899).withValues(alpha: 0.16),
-                    child: const Icon(
-                      Icons.audiotrack_rounded,
-                      color: Color(0xFFEC4899),
+                    _attachOption(
+                      ctx,
+                      icon: Icons.headphones_rounded,
+                      label: 'Audio',
+                      color: const Color(0xFFEC4899),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(
+                          _controller.pickAndSendFiles(
+                            peer,
+                            mimeType: 'audio/*',
+                          ),
+                        );
+                      },
                     ),
-                  ),
-                  title: const Text('Audio'),
-                  subtitle: const Text('Music, recordings, and audio clips'),
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    unawaited(
-                      _controller.pickAndSendFiles(
-                        peer,
-                        mimeType: 'audio/*',
-                      ),
-                    );
-                  },
-                ),
-                ListTile(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  leading: CircleAvatar(
-                    backgroundColor:
-                        const Color(0xFF16A34A).withValues(alpha: 0.16),
-                    child: const Icon(
-                      Icons.android_rounded,
-                      color: Color(0xFF16A34A),
+                    _attachOption(
+                      ctx,
+                      icon: Icons.android_rounded,
+                      label: 'Apps',
+                      color: const Color(0xFF16A34A),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(_showAppPickerSheet(context));
+                      },
                     ),
-                  ),
-                  title: const Text('Installed Apps (APK)'),
-                  subtitle: const Text('Share apps installed on this phone'),
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    unawaited(_showAppPickerSheet(context));
-                  },
+                  ],
                 ),
               ],
             ),
           ),
         );
       },
+    );
+  }
+
+  Widget _attachOption(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: color,
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: color.withValues(alpha: 0.28),
+                    blurRadius: 10,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Icon(icon, color: Colors.white, size: 26),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              label,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

@@ -64,6 +64,9 @@ class DeviceInfo {
   const DeviceInfo({
     required this.id,
     required this.name,
+    this.profileBio = '',
+    this.profileAvatar = 'person',
+    this.profileColor = 0xFF0E7490,
     required this.port,
     required this.primaryIp,
     required this.addresses,
@@ -80,6 +83,9 @@ class DeviceInfo {
 
   final String id;
   final String name;
+  final String profileBio;
+  final String profileAvatar;
+  final int profileColor;
   final int port;
   final String primaryIp;
   final List<NetworkAddressInfo> addresses;
@@ -99,6 +105,9 @@ class DeviceInfo {
     return DeviceInfo(
       id: (map['id'] as String?) ?? '',
       name: (map['name'] as String?) ?? 'BeamDrop Device',
+      profileBio: (map['profileBio'] as String?) ?? '',
+      profileAvatar: (map['profileAvatar'] as String?) ?? 'person',
+      profileColor: ((map['profileColor'] as num?)?.toInt()) ?? 0xFF0E7490,
       port: ((map['port'] as num?)?.toInt()) ?? 45454,
       primaryIp: (map['primaryIp'] as String?) ?? '0.0.0.0',
       addresses: rawAddrs
@@ -551,4 +560,27 @@ class ChatMessage {
       error: map['error'] as String?,
     );
   }
+}
+
+class ChatTimelineItem {
+  ChatTimelineItem.message(ChatMessage this.message)
+      : transfer = null,
+        activeTransfer = null,
+        timestampMs = message.timestampMs;
+
+  ChatTimelineItem.transfer(TransferRecord this.transfer)
+      : message = null,
+        activeTransfer = null,
+        timestampMs = transfer.timestampMs;
+
+  const ChatTimelineItem.active(
+    TransferProgress this.activeTransfer,
+    this.timestampMs,
+  )   : message = null,
+        transfer = null;
+
+  final ChatMessage? message;
+  final TransferRecord? transfer;
+  final TransferProgress? activeTransfer;
+  final int timestampMs;
 }

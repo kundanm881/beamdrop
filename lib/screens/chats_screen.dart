@@ -92,8 +92,8 @@ class ChatsScreen extends GetView<AppController> {
   Widget _buildConversationCard(BuildContext context, PeerDevice peer) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final messages = controller.messagesForPeer(peer.ip);
-    final lastMessage = messages.isNotEmpty ? messages.last : null;
+    final activity = controller.lastActivityForPeer(peer.ip);
+    final lastMessage = activity.lastMessage;
     final unread = controller.unreadChatCountFor(peer.ip);
     final typing = controller.isPeerTyping(peer.ip);
     final badgeColor = switch (peer.transport) {
@@ -142,10 +142,10 @@ class ChatsScreen extends GetView<AppController> {
                 ),
               ),
             ),
-            if (lastMessage != null) ...[
+            if (activity.timestampMs > 0) ...[
               const SizedBox(width: 8),
               Text(
-                formatTimestamp(lastMessage.timestampMs),
+                formatTimestamp(activity.timestampMs),
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(
                       color:
                           unread > 0 ? scheme.primary : scheme.onSurfaceVariant,
@@ -159,7 +159,14 @@ class ChatsScreen extends GetView<AppController> {
           padding: const EdgeInsets.only(top: 3),
           child: Row(
             children: [
-              if (!typing && lastMessage != null && lastMessage.isSent) ...[
+              if (!typing && activity.isTransfer) ...[
+                Icon(
+                  Icons.insert_drive_file_rounded,
+                  size: 14,
+                  color: scheme.primary,
+                ),
+                const SizedBox(width: 4),
+              ] else if (!typing && lastMessage != null && lastMessage.isSent) ...[
                 Icon(
                   switch (lastMessage.status) {
                     'sending' => Icons.schedule_rounded,
@@ -180,8 +187,9 @@ class ChatsScreen extends GetView<AppController> {
                 child: Text(
                   typing
                       ? 'typing...'
-                      : (lastMessage?.text ??
-                          '${transportLabel(peer.transport)} · ${peer.ip}:${peer.port}'),
+                      : (activity.timestampMs > 0
+                          ? activity.preview
+                          : '${transportLabel(peer.transport)} · ${peer.ip}:${peer.port}'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(

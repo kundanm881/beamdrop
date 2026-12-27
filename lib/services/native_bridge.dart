@@ -44,6 +44,24 @@ class NativeBridge {
     return DeviceInfo.fromMap(map ?? const {});
   }
 
+  Future<DeviceInfo> updateProfile({
+    required String name,
+    required String bio,
+    required String avatar,
+    required int color,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'updateProfile',
+      {
+        'name': name,
+        'bio': bio,
+        'avatar': avatar,
+        'color': color,
+      },
+    );
+    return DeviceInfo.fromMap(map ?? const {});
+  }
+
   Future<PermissionState> getPermissions() async {
     final map = await _method.invokeMapMethod<dynamic, dynamic>('getPermissions');
     return PermissionState.fromMap(map ?? const {});
