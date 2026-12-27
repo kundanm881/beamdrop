@@ -63,6 +63,8 @@ class AppController extends GetxController {
   final stagedItems = <ShareItem>[].obs;
   final selectedAppPackages = <String>{}.obs;
   final activeTransfers = <String, TransferProgress>{}.obs;
+  final Map<String, ({PeerDevice peer, List<ShareItem> items})>
+      _sentItemsByBatch = {};
   final history = <TransferRecord>[].obs;
   final incomingQueue = <IncomingRequest>[].obs;
 
@@ -225,7 +227,20 @@ class AppController extends GetxController {
         _rememberChatPeer(key, peerName, 0);
         _setPeerTyping(key, isTyping);
       },
+      onSendBatchStarted: (batchId, peer, item) {
+        _sentItemsByBatch[batchId] = (peer: peer, items: [item]);
+      },
       onTransferProgress: (progress) {
+        final prev = activeTransfers[progress.batchId];
+        if (prev != null &&
+            ((prev.status == 'cancelled' && progress.status != 'cancelled') ||
+                (prev.status == 'paused' &&
+                    progress.status == 'transferring'))) {
+          return;
+        }
+        if (progress.status == 'completed') {
+          _sentItemsByBatch.remove(progress.batchId);
+        }
         final mappedKey = canonicalPeerKeyFor(progress.peerIp);
         final mapped = mappedKey == progress.peerIp
             ? progress
@@ -295,6 +310,7 @@ class AppController extends GetxController {
 
       final info = results[0] as DeviceInfo;
       deviceInfo.value = info;
+      _internetService.setSelfName(info.name);
       autoAccept.value = info.autoAccept;
       backgroundEnabled.value = info.backgroundEnabled;
       backgroundServiceRunning.value = info.backgroundServiceRunning;
@@ -446,6 +462,16 @@ class AppController extends GetxController {
 
       case 'transferProgress':
         final progress = TransferProgress.fromMap(event.data);
+        final prev = activeTransfers[progress.batchId];
+        if (prev != null &&
+            ((prev.status == 'cancelled' && progress.status != 'cancelled') ||
+                (prev.status == 'paused' &&
+                    progress.status == 'transferring'))) {
+          break;
+        }
+        if (progress.status == 'completed') {
+          _sentItemsByBatch.remove(progress.batchId);
+        }
         final mappedKey = canonicalPeerKeyFor(progress.peerIp);
         final mapped = mappedKey == progress.peerIp
             ? progress
@@ -581,7 +607,9 @@ class AppController extends GetxController {
 
   Future<void> refreshDeviceInfo() async {
     try {
-      deviceInfo.value = await _bridge.getDeviceInfo();
+      final info = await _bridge.getDeviceInfo();
+      deviceInfo.value = info;
+      _internetService.setSelfName(info.name);
       permissions.value = await _bridge.getPermissions();
     } catch (_) {
       // Ignore transient lookup errors
@@ -592,7 +620,9 @@ class AppController extends GetxController {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return;
     try {
-      deviceInfo.value = await _bridge.setDeviceName(trimmed);
+      final info = await _bridge.setDeviceName(trimmed);
+      deviceInfo.value = info;
+      _internetService.setSelfName(info.name);
       _showNotice('Device renamed to $trimmed');
     } catch (e) {
       _showNotice('Could not rename device: $e', isError: true);
@@ -608,12 +638,14 @@ class AppController extends GetxController {
     final trimmedName = name.trim();
     if (trimmedName.isEmpty) return;
     try {
-      deviceInfo.value = await _bridge.updateProfile(
+      final info = await _bridge.updateProfile(
         name: trimmedName,
         bio: bio.trim(),
         avatar: avatar,
         color: color,
       );
+      deviceInfo.value = info;
+      _internetService.setSelfName(info.name);
       _showNotice('Profile updated');
     } catch (e) {
       _showNotice('Could not update profile: $e', isError: true);
@@ -1154,6 +1186,34 @@ class AppController extends GetxController {
     return match?.key ?? cleanIp;
   }
 
+  bool _isPlaceholderPeerName(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    final lower = trimmed.toLowerCase();
+    if (lower == 'beamdrop' ||
+        lower == 'internet peer' ||
+        lower == 'device' ||
+        lower == 'android device' ||
+        lower == 'unknown device') {
+      return true;
+    }
+    if (lower.startsWith('webrtc:')) return true;
+    final digitsOnly = trimmed.replaceAll(RegExp(r'[\s-]'), '');
+    if (RegExp(r'^\d{7,10}$').hasMatch(digitsOnly)) return true;
+    return isValidIpv4(trimmed);
+  }
+
+  String _pickBetterPeerName(String existingName, String incomingName) {
+    final incoming = incomingName.trim();
+    final existing = existingName.trim();
+    if (existing.isEmpty) return incoming;
+    if (incoming.isEmpty) return existing;
+    if (!_isPlaceholderPeerName(existing) && _isPlaceholderPeerName(incoming)) {
+      return existing;
+    }
+    return incoming;
+  }
+
   String _upsertPairedPeer({
     required String preferredKey,
     required String name,
@@ -1173,7 +1233,7 @@ class AppController extends GetxController {
     final cleanCode = (internetCode ?? '').replaceAll(RegExp(r'\D'), '');
     if (existing != null) {
       final updated = existing.copyWith(
-        name: name.trim().isNotEmpty ? name.trim() : existing.name,
+        name: _pickBetterPeerName(existing.name, name),
         deviceId: deviceId,
         localIp: localIp,
         localPort: localPort,
@@ -1434,12 +1494,15 @@ class AppController extends GetxController {
       return;
     }
     try {
-      await _bridge.sendItems(
+      final batchId = await _bridge.sendItems(
         targetIp: active.ip,
         targetPort: active.port,
         targetName: active.name,
         items: items,
       );
+      if (batchId.isNotEmpty) {
+        _sentItemsByBatch[batchId] = (peer: active, items: List.from(items));
+      }
     } catch (e) {
       _showNotice('Failed to start transfer: $e', isError: true);
     }
@@ -1471,11 +1534,99 @@ class AppController extends GetxController {
     await _bridge.respondToIncoming(batchId, accepted);
   }
 
+  Future<void> pauseTransfer(String batchId) async {
+    final existing = activeTransfers[batchId];
+    if (existing != null && !existing.isFinished) {
+      activeTransfers[batchId] = TransferProgress(
+        batchId: existing.batchId,
+        direction: existing.direction,
+        peerName: existing.peerName,
+        peerIp: existing.peerIp,
+        status: 'paused',
+        itemName: existing.itemName,
+        itemIndex: existing.itemIndex,
+        itemCount: existing.itemCount,
+        bytesTransferred: existing.bytesTransferred,
+        totalBytes: existing.totalBytes,
+        progress: existing.progress,
+        speedBps: 0,
+        etaSeconds: 0,
+        verified: false,
+      );
+    }
+    if (batchId.startsWith('rtc_')) {
+      await _internetService.pauseTransfer(batchId);
+      return;
+    }
+    await _bridge.pauseTransfer(batchId);
+  }
+
+  Future<void> resumeTransfer(String batchId) async {
+    final existing = activeTransfers[batchId];
+    if (existing != null && existing.status == 'paused') {
+      activeTransfers[batchId] = TransferProgress(
+        batchId: existing.batchId,
+        direction: existing.direction,
+        peerName: existing.peerName,
+        peerIp: existing.peerIp,
+        status: 'transferring',
+        itemName: existing.itemName,
+        itemIndex: existing.itemIndex,
+        itemCount: existing.itemCount,
+        bytesTransferred: existing.bytesTransferred,
+        totalBytes: existing.totalBytes,
+        progress: existing.progress,
+        speedBps: 0,
+        etaSeconds: 0,
+        verified: false,
+      );
+    }
+    if (batchId.startsWith('rtc_')) {
+      await _internetService.resumeTransfer(batchId);
+      return;
+    }
+    await _bridge.resumeTransfer(batchId);
+  }
+
   Future<void> cancelTransfer(String batchId) async {
+    final existing = activeTransfers[batchId];
+    if (existing != null) {
+      activeTransfers[batchId] = TransferProgress(
+        batchId: existing.batchId,
+        direction: existing.direction,
+        peerName: existing.peerName,
+        peerIp: existing.peerIp,
+        status: 'cancelled',
+        itemName: existing.itemName,
+        itemIndex: existing.itemIndex,
+        itemCount: existing.itemCount,
+        bytesTransferred: existing.bytesTransferred,
+        totalBytes: existing.totalBytes,
+        progress: existing.progress,
+        speedBps: 0,
+        etaSeconds: 0,
+        verified: false,
+      );
+    }
+    if (batchId.startsWith('rtc_')) {
+      await _internetService.cancelTransfer(batchId);
+      return;
+    }
     await _bridge.cancelTransfer(batchId);
   }
 
+  bool canRetryTransfer(String batchId) =>
+      _sentItemsByBatch.containsKey(batchId);
+
+  Future<void> retryTransfer(String batchId) async {
+    final entry = _sentItemsByBatch.remove(batchId);
+    if (entry == null) return;
+    activeTransfers.remove(batchId);
+    await sendFilesDirectlyToPeer(entry.peer, entry.items);
+  }
+
   void dismissFinishedTransfer(String batchId) {
+    _sentItemsByBatch.remove(batchId);
     activeTransfers.remove(batchId);
   }
 
@@ -1528,7 +1679,10 @@ class AppController extends GetxController {
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     for (final active in activeTransfers.values) {
-      if (!active.isFinished && matchesPeer(active.peerIp)) {
+      final show = !active.isFinished ||
+          active.status == 'cancelled' ||
+          active.status == 'failed';
+      if (show && matchesPeer(active.peerIp)) {
         items.add(ChatTimelineItem.active(active, nowMs));
       }
     }
@@ -1701,11 +1855,16 @@ class AppController extends GetxController {
   }
 
   void _rememberChatPeer(String ip, String name, int port) {
+    final existing = chatPeersByIp[ip];
+    final nextName = _pickBetterPeerName(
+      existing?.name ?? '',
+      name.isEmpty ? ip : name,
+    );
     chatPeersByIp[ip] = PeerDevice(
       id: 'chat_$ip',
-      name: name.isEmpty ? ip : name,
+      name: nextName.isEmpty ? ip : nextName,
       ip: ip,
-      port: port > 0 ? port : 45454,
+      port: port > 0 ? port : (existing?.port ?? 45454),
       transport: ip.startsWith('webrtc:') ? 'internet' : 'lan',
       status: 'connected',
     );

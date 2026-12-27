@@ -376,6 +376,18 @@ class MainActivity : FlutterActivity() {
                 result.success(true)
             }
 
+            "pauseTransfer" -> {
+                val batchId = call.argument<String>("batchId") ?: ""
+                transferEngine.pauseTransfer(batchId)
+                result.success(true)
+            }
+
+            "resumeTransfer" -> {
+                val batchId = call.argument<String>("batchId") ?: ""
+                transferEngine.resumeTransfer(batchId)
+                result.success(true)
+            }
+
             "setAutoAccept" -> {
                 val enabled = call.argument<Boolean>("enabled") ?: false
                 transferEngine.setAutoAccept(enabled)

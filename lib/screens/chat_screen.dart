@@ -858,6 +858,11 @@ class _ChatScreenState extends State<ChatScreen> {
         : scheme.onSurfaceVariant;
     final eta = formatEta(active.etaSeconds);
     final pct = (active.progress * 100).round();
+    final isCancelled = active.status == 'cancelled';
+    final isFailed = active.status == 'failed';
+    final isStopped = isCancelled || isFailed;
+    final canRetry =
+        isStopped && isSent && _controller.canRetryTransfer(active.batchId);
 
     return Align(
       alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
@@ -869,7 +874,13 @@ class _ChatScreenState extends State<ChatScreen> {
           margin: const EdgeInsets.only(bottom: 8),
           padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
           decoration: BoxDecoration(
-            color: bubbleColor,
+            color: isFailed
+                ? scheme.errorContainer
+                : (isCancelled
+                    ? (isSent
+                        ? bubbleColor.withValues(alpha: 0.78)
+                        : scheme.surfaceContainerHighest)
+                    : bubbleColor),
             borderRadius: BorderRadius.only(
               topLeft: const Radius.circular(18),
               topRight: const Radius.circular(18),
@@ -883,9 +894,15 @@ class _ChatScreenState extends State<ChatScreen> {
               Row(
                 children: [
                   Icon(
-                    isSent ? Icons.upload_rounded : Icons.download_rounded,
+                    isFailed
+                        ? Icons.error_outline_rounded
+                        : (isCancelled
+                            ? Icons.cancel_outlined
+                            : (isSent
+                                ? Icons.upload_rounded
+                                : Icons.download_rounded)),
                     size: 18,
-                    color: textColor,
+                    color: isFailed ? scheme.onErrorContainer : textColor,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -894,35 +911,101 @@ class _ChatScreenState extends State<ChatScreen> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: textColor,
+                        color: isFailed ? scheme.onErrorContainer : textColor,
                         fontWeight: FontWeight.w700,
                         fontSize: 13.5,
                       ),
                     ),
                   ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    tooltip: 'Cancel transfer',
-                    onPressed: () => _controller.cancelTransfer(active.batchId),
-                    icon: Icon(Icons.close_rounded, size: 18, color: textColor),
-                  ),
+                  if (isStopped) ...[
+                    if (canRetry)
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Retry transfer',
+                        onPressed: () =>
+                            _controller.retryTransfer(active.batchId),
+                        icon: Icon(
+                          Icons.refresh_rounded,
+                          size: 18,
+                          color: isFailed ? scheme.onErrorContainer : textColor,
+                        ),
+                      ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Remove',
+                      onPressed: () =>
+                          _controller.dismissFinishedTransfer(active.batchId),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: isFailed ? scheme.onErrorContainer : textColor,
+                      ),
+                    ),
+                  ] else ...[
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: active.status == 'paused'
+                          ? 'Resume transfer'
+                          : 'Pause transfer',
+                      onPressed: () => active.status == 'paused'
+                          ? _controller.resumeTransfer(active.batchId)
+                          : _controller.pauseTransfer(active.batchId),
+                      icon: Icon(
+                        active.status == 'paused'
+                            ? Icons.play_arrow_rounded
+                            : Icons.pause_rounded,
+                        size: 18,
+                        color: textColor,
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Cancel transfer',
+                      onPressed: () =>
+                          _controller.cancelTransfer(active.batchId),
+                      icon: Icon(Icons.close_rounded, size: 18, color: textColor),
+                    ),
+                  ],
                 ],
               ),
               const SizedBox(height: 6),
               LinearProgressIndicator(
-                value: active.totalBytes > 0 ? active.progress : null,
-                backgroundColor: isSent
-                    ? Colors.white.withValues(alpha: 0.25)
-                    : scheme.surface,
-                color: isSent ? Colors.white : scheme.primary,
+                value: isStopped
+                    ? active.progress
+                    : (active.totalBytes > 0
+                        ? active.progress
+                        : (active.status == 'paused' ? 0 : null)),
+                backgroundColor: isFailed
+                    ? scheme.onErrorContainer.withValues(alpha: 0.18)
+                    : (isSent
+                        ? Colors.white.withValues(alpha: 0.25)
+                        : scheme.surface),
+                color: isFailed
+                    ? scheme.error
+                    : (isCancelled
+                        ? (isSent ? Colors.white70 : scheme.outline)
+                        : (isSent ? Colors.white : scheme.primary)),
                 borderRadius: BorderRadius.circular(6),
               ),
               const SizedBox(height: 5),
               Text(
-                '${isSent ? 'Sending' : 'Receiving'} · $pct% · '
-                '${formatSpeed(active.speedBps)}'
-                '${eta.isNotEmpty ? ' · $eta' : ''}',
-                style: TextStyle(color: metaColor, fontSize: 11),
+                isCancelled
+                    ? 'Cancelled · $pct% · '
+                        '${formatBytes(active.bytesTransferred)}'
+                        '${active.totalBytes > 0 ? ' / ${formatBytes(active.totalBytes)}' : ''}'
+                    : (isFailed
+                        ? 'Failed${active.error != null && active.error!.isNotEmpty ? ' · ${active.error}' : ''}'
+                        : (active.status == 'paused'
+                            ? 'Paused · $pct% · '
+                                '${formatBytes(active.bytesTransferred)}'
+                                '${active.totalBytes > 0 ? ' / ${formatBytes(active.totalBytes)}' : ''}'
+                            : '${isSent ? 'Sending' : 'Receiving'} · $pct% · '
+                                '${formatSpeed(active.speedBps)}'
+                                '${eta.isNotEmpty ? ' · $eta' : ''}')),
+                style: TextStyle(
+                  color: isFailed ? scheme.onErrorContainer : metaColor,
+                  fontSize: 11,
+                ),
               ),
             ],
           ),

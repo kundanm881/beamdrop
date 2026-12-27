@@ -56,6 +56,8 @@ class TransferEngine(
     private var internetCode: String = prefs.getString(BeamProtocol.KEY_INTERNET_CODE, "") ?: ""
 
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val pauseMonitors = ConcurrentHashMap<String, Any>()
     private val activeSockets = ConcurrentHashMap<String, Socket>()
     private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
     private val historyLock = Any()
@@ -152,6 +154,10 @@ class TransferEngine(
 
     fun cancelTransfer(batchId: String) {
         cancelFlags[batchId]?.set(true)
+        pauseFlags[batchId]?.set(false)
+        pauseMonitors[batchId]?.let { lock ->
+            synchronized(lock) { (lock as Object).notifyAll() }
+        }
         activeSockets[batchId]?.let {
             try {
                 it.close()
@@ -163,6 +169,85 @@ class TransferEngine(
             it.accepted.set(false)
             it.latch.countDown()
         }
+    }
+
+    fun pauseTransfer(batchId: String) {
+        pauseFlags.getOrPut(batchId) { AtomicBoolean(false) }.set(true)
+        activeSockets[batchId]?.let {
+            try {
+                it.soTimeout = 0
+            } catch (_: Exception) {
+                // Ignored
+            }
+        }
+    }
+
+    fun resumeTransfer(batchId: String) {
+        pauseFlags[batchId]?.set(false)
+        activeSockets[batchId]?.let {
+            try {
+                it.soTimeout = BeamProtocol.SOCKET_READ_TIMEOUT_MS
+            } catch (_: Exception) {
+                // Ignored
+            }
+        }
+        pauseMonitors[batchId]?.let { lock ->
+            synchronized(lock) { (lock as Object).notifyAll() }
+        }
+    }
+
+    private fun waitIfPaused(
+        batchId: String,
+        direction: String,
+        peerName: String,
+        peerIp: String,
+        itemName: String,
+        itemIndex: Int,
+        itemCount: Int,
+        bytesTransferred: Long,
+        totalBytes: Long,
+        cancelFlag: AtomicBoolean
+    ) {
+        val flag = pauseFlags.getOrPut(batchId) { AtomicBoolean(false) }
+        val lock = pauseMonitors.getOrPut(batchId) { Any() }
+        if (!flag.get()) return
+
+        emitProgress(
+            batchId = batchId,
+            direction = direction,
+            peerName = peerName,
+            peerIp = peerIp,
+            status = "paused",
+            itemName = itemName,
+            itemIndex = itemIndex,
+            itemCount = itemCount,
+            bytesTransferred = bytesTransferred,
+            totalBytes = totalBytes,
+            speedBps = 0L
+        )
+        synchronized(lock) {
+            while (flag.get() && !cancelFlag.get()) {
+                try {
+                    (lock as Object).wait(500L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+        if (cancelFlag.get()) throw CancelledException()
+        emitProgress(
+            batchId = batchId,
+            direction = direction,
+            peerName = peerName,
+            peerIp = peerIp,
+            status = "transferring",
+            itemName = itemName,
+            itemIndex = itemIndex,
+            itemCount = itemCount,
+            bytesTransferred = bytesTransferred,
+            totalBytes = totalBytes,
+            speedBps = 0L
+        )
     }
 
     fun sendItems(
@@ -375,6 +460,18 @@ class TransferEngine(
                         val buffered = BufferedInputStream(stream, BeamProtocol.CHUNK_SIZE)
                         while (true) {
                             if (cancelFlag.get()) throw CancelledException()
+                            waitIfPaused(
+                                batchId = batchId,
+                                direction = "send",
+                                peerName = targetName,
+                                peerIp = targetIp,
+                                itemName = entry.spec.name,
+                                itemIndex = index,
+                                itemCount = resolvedEntries.size,
+                                bytesTransferred = globalBytes,
+                                totalBytes = maxOf(totalBytes, globalBytes),
+                                cancelFlag = cancelFlag
+                            )
                             val read = buffered.read(buffer)
                             if (read <= 0) break
                             out.write(buffer, 0, read)
@@ -806,6 +903,18 @@ class TransferEngine(
                         var remaining = expectedSize
                         while (remaining > 0) {
                             if (cancelFlag.get()) throw CancelledException()
+                            waitIfPaused(
+                                batchId = batchId,
+                                direction = "receive",
+                                peerName = senderName,
+                                peerIp = senderIp,
+                                itemName = item.name,
+                                itemIndex = index,
+                                itemCount = itemList.size,
+                                bytesTransferred = globalBytes,
+                                totalBytes = maxOf(totalBytes, globalBytes),
+                                cancelFlag = cancelFlag
+                            )
                             val toRead = minOf(buffer.size.toLong(), remaining).toInt()
                             val read = input.read(buffer, 0, toRead)
                             if (read < 0) throw EOFException("Connection closed unexpectedly")
@@ -910,6 +1019,8 @@ class TransferEngine(
         } finally {
             if (!isChatFrame) {
                 cancelFlags.remove(batchId)
+                pauseFlags.remove(batchId)
+                pauseMonitors.remove(batchId)
                 activeSockets.remove(batchId)
                 pendingApprovals.remove(batchId)
             }

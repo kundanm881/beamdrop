@@ -349,6 +349,18 @@ class NativeBridge {
     await _method.invokeMethod('cancelTransfer', {'batchId': batchId});
   }
 
+  Future<void> pauseTransfer(String batchId) async {
+    try {
+      await _method.invokeMethod('pauseTransfer', {'batchId': batchId});
+    } catch (_) {}
+  }
+
+  Future<void> resumeTransfer(String batchId) async {
+    try {
+      await _method.invokeMethod('resumeTransfer', {'batchId': batchId});
+    } catch (_) {}
+  }
+
   Future<bool> setAutoAccept(bool enabled) async {
     return (await _method.invokeMethod<bool>('setAutoAccept', {'enabled': enabled})) ??
         enabled;

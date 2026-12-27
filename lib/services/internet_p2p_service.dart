@@ -523,6 +523,7 @@ class InternetP2PService {
     this.probeLocalReachable,
     this.onPeerEndpointInfo,
     this.onLocalPeerDetected,
+    this.onSendBatchStarted,
   });
 
   static const _iceConfig = <String, dynamic>{
@@ -563,6 +564,8 @@ class InternetP2PService {
     required int localPort,
     String? internetCode,
   })? onLocalPeerDetected;
+  final void Function(String batchId, PeerDevice peer, ShareItem item)?
+      onSendBatchStarted;
 
   bool get _hasInternet => isInternetAvailable?.call() ?? true;
 
@@ -654,6 +657,13 @@ class InternetP2PService {
   static const _ntfyBaseUrl = 'https://ntfy.sh';
 
   String _selfName = 'BeamDrop';
+
+  void setSelfName(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isNotEmpty) {
+      _selfName = trimmed;
+    }
+  }
   String? _lastHostCode;
   final Map<String, _WebRtcPeerSession> _pendingOffersByCode = {};
   final Map<String, HttpClient> _answerStreamsByCode = {};
@@ -667,6 +677,12 @@ class InternetP2PService {
   final Set<String> _processedAnswerIds = {};
   final Map<String, List<_QueuedOutboundChat>> _queuedChats = {};
   final Map<String, Map<String, _QueuedOutboundChat>> _unackedChats = {};
+  final Set<String> _cancelledBatchIds = {};
+  final Set<String> _pausedBatchIds = {};
+  final Map<String, Completer<void>> _resumeWaiters = {};
+  final Map<String, _WebRtcPeerSession> _activeSendSessions = {};
+  final Map<String, _WebRtcPeerSession> _activeReceiveSessions = {};
+  final Map<String, TransferProgress> _activeSendSnapshots = {};
 
   bool get hasPendingInvite => _pendingOffersByCode.isNotEmpty;
   String? get activeHostCode => _lastHostCode;
@@ -936,6 +952,7 @@ class InternetP2PService {
     final digits = normalizeNumericCode(fixedCode);
     final codeToUse =
         isValidNumericConnectCode(digits) ? digits : generateNumericCode();
+    setSelfName(selfName);
     _manuallyRemovedCodes.remove(codeToUse);
     if (isReconnect && (_sessions[codeToUse]?.isActiveOrConnecting ?? false)) {
       debugPrint('[P2P] Host skip reconnect for $codeToUse (already active/connecting)');
@@ -1124,6 +1141,7 @@ class InternetP2PService {
     if (!isValidNumericConnectCode(digits)) {
       throw const FormatException('Enter a 7 to 10 digit number.');
     }
+    setSelfName(selfName);
     _manuallyRemovedCodes.remove(digits);
     if (isReconnect && (_sessions[digits]?.isActiveOrConnecting ?? false)) {
       debugPrint('[P2P] Joiner skip reconnect for $digits (already active/connecting)');
@@ -1927,6 +1945,131 @@ class InternetP2PService {
     } catch (_) {}
   }
 
+  /// Pauses an active WebRTC send or receive transfer and notifies the remote peer.
+  Future<bool> pauseTransfer(String batchId) async {
+    if (batchId.isEmpty || _cancelledBatchIds.contains(batchId)) return false;
+    _pausedBatchIds.add(batchId);
+    final session =
+        _activeSendSessions[batchId] ?? _activeReceiveSessions[batchId];
+    if (session != null) {
+      try {
+        await session.channel?.send(
+          RTCDataChannelMessage(
+            jsonEncode({'type': 'file_pause', 'batchId': batchId}),
+          ),
+        );
+      } catch (_) {}
+      return true;
+    }
+    return false;
+  }
+
+  /// Resumes a paused WebRTC send or receive transfer from the exact byte offset.
+  Future<bool> resumeTransfer(String batchId) async {
+    if (batchId.isEmpty) return false;
+    _pausedBatchIds.remove(batchId);
+    final waiter = _resumeWaiters.remove(batchId);
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete();
+    }
+    final session =
+        _activeSendSessions[batchId] ?? _activeReceiveSessions[batchId];
+    if (session != null) {
+      try {
+        await session.channel?.send(
+          RTCDataChannelMessage(
+            jsonEncode({'type': 'file_resume', 'batchId': batchId}),
+          ),
+        );
+      } catch (_) {}
+      return true;
+    }
+    return false;
+  }
+
+  /// Cancels an active WebRTC send or receive transfer and notifies the remote peer.
+  Future<bool> cancelTransfer(String batchId) async {
+    if (batchId.isEmpty) return false;
+    _cancelledBatchIds.add(batchId);
+    _pausedBatchIds.remove(batchId);
+    final waiter = _resumeWaiters.remove(batchId);
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete();
+    }
+    var handled = false;
+
+    final sendSession = _activeSendSessions.remove(batchId);
+    final sendSnap = _activeSendSnapshots.remove(batchId);
+    if (sendSession != null) {
+      handled = true;
+      try {
+        await sendSession.channel?.send(
+          RTCDataChannelMessage(
+            jsonEncode({'type': 'file_cancel', 'batchId': batchId}),
+          ),
+        );
+      } catch (_) {}
+      onTransferProgress(
+        TransferProgress(
+          batchId: batchId,
+          direction: 'send',
+          peerName: sendSnap?.peerName ?? sendSession.name,
+          peerIp: sendSnap?.peerIp ?? peerIpForCode(sendSession.code),
+          status: 'cancelled',
+          itemName: sendSnap?.itemName ?? 'File',
+          itemIndex: sendSnap?.itemIndex ?? 0,
+          itemCount: sendSnap?.itemCount ?? 1,
+          bytesTransferred: sendSnap?.bytesTransferred ?? 0,
+          totalBytes: sendSnap?.totalBytes ?? 0,
+          progress: sendSnap?.progress ?? 0,
+          speedBps: 0,
+          etaSeconds: 0,
+          verified: false,
+        ),
+      );
+    }
+
+    for (final session in _sessions.values) {
+      final incoming = session.incomingFile;
+      if (incoming != null && incoming.batchId == batchId) {
+        handled = true;
+        session.incomingFile = null;
+        try {
+          final f = File(incoming.tempPath);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+        try {
+          await session.channel?.send(
+            RTCDataChannelMessage(
+              jsonEncode({'type': 'file_cancel', 'batchId': batchId}),
+            ),
+          );
+        } catch (_) {}
+        onTransferProgress(
+          TransferProgress(
+            batchId: batchId,
+            direction: 'receive',
+            peerName: incoming.peerName,
+            peerIp: incoming.peerIp,
+            status: 'cancelled',
+            itemName: incoming.name,
+            itemIndex: 0,
+            itemCount: 1,
+            bytesTransferred: incoming.receivedBytes,
+            totalBytes: incoming.totalSize,
+            progress: incoming.totalSize > 0
+                ? (incoming.receivedBytes / incoming.totalSize).clamp(0.0, 1.0)
+                : 0.0,
+            speedBps: 0,
+            etaSeconds: 0,
+            verified: false,
+          ),
+        );
+      }
+    }
+    return handled;
+  }
+
   Future<void> sendItems(PeerDevice peer, List<ShareItem> items) async {
     final session = _sessionFor(peer.ip);
     if (session == null || !session.isOpen || session.channel == null) {
@@ -1941,8 +2084,129 @@ class InternetP2PService {
       var sentBytes = 0;
       var totalSize = item.size;
       var offset = 0;
+      _activeSendSessions[batchId] = session;
+      onSendBatchStarted?.call(batchId, peer, item);
+      _activeSendSnapshots[batchId] = TransferProgress(
+        batchId: batchId,
+        direction: 'send',
+        peerName: peer.name,
+        peerIp: peer.ip,
+        status: 'transferring',
+        itemName: item.name,
+        itemIndex: i,
+        itemCount: items.length,
+        bytesTransferred: 0,
+        totalBytes: totalSize,
+        progress: 0,
+        speedBps: 0,
+        etaSeconds: 0,
+        verified: false,
+      );
+
+      Future<void> emitCancelled() async {
+        try {
+          await session.channel?.send(
+            RTCDataChannelMessage(
+              jsonEncode({'type': 'file_cancel', 'batchId': batchId}),
+            ),
+          );
+        } catch (_) {}
+        onTransferProgress(
+          TransferProgress(
+            batchId: batchId,
+            direction: 'send',
+            peerName: peer.name,
+            peerIp: peer.ip,
+            status: 'cancelled',
+            itemName: item.name,
+            itemIndex: i,
+            itemCount: items.length,
+            bytesTransferred: sentBytes,
+            totalBytes: totalSize,
+            progress: totalSize > 0
+                ? (sentBytes / totalSize).clamp(0.0, 1.0)
+                : 0.0,
+            speedBps: 0,
+            etaSeconds: 0,
+            verified: false,
+          ),
+        );
+      }
+
+      Future<void> waitIfPaused() async {
+        if (!_pausedBatchIds.contains(batchId)) return;
+        try {
+          await session.channel?.send(
+            RTCDataChannelMessage(
+              jsonEncode({'type': 'file_pause', 'batchId': batchId}),
+            ),
+          );
+        } catch (_) {}
+        onTransferProgress(
+          TransferProgress(
+            batchId: batchId,
+            direction: 'send',
+            peerName: peer.name,
+            peerIp: peer.ip,
+            status: 'paused',
+            itemName: item.name,
+            itemIndex: i,
+            itemCount: items.length,
+            bytesTransferred: sentBytes,
+            totalBytes: totalSize,
+            progress: totalSize > 0
+                ? (sentBytes / totalSize).clamp(0.0, 1.0)
+                : 0.0,
+            speedBps: 0,
+            etaSeconds: 0,
+            verified: false,
+          ),
+        );
+        while (_pausedBatchIds.contains(batchId) &&
+            !_cancelledBatchIds.contains(batchId)) {
+          final waiter = Completer<void>();
+          _resumeWaiters[batchId] = waiter;
+          await waiter.future;
+          if (identical(_resumeWaiters[batchId], waiter)) {
+            _resumeWaiters.remove(batchId);
+          }
+        }
+        if (!_cancelledBatchIds.contains(batchId)) {
+          try {
+            await session.channel?.send(
+              RTCDataChannelMessage(
+                jsonEncode({'type': 'file_resume', 'batchId': batchId}),
+              ),
+            );
+          } catch (_) {}
+          onTransferProgress(
+            TransferProgress(
+              batchId: batchId,
+              direction: 'send',
+              peerName: peer.name,
+              peerIp: peer.ip,
+              status: 'transferring',
+              itemName: item.name,
+              itemIndex: i,
+              itemCount: items.length,
+              bytesTransferred: sentBytes,
+              totalBytes: totalSize,
+              progress: totalSize > 0
+                  ? (sentBytes / totalSize).clamp(0.0, 1.0)
+                  : 0.0,
+              speedBps: 0,
+              etaSeconds: 0,
+              verified: false,
+            ),
+          );
+        }
+      }
 
       try {
+        if (_cancelledBatchIds.contains(batchId)) {
+          await emitCancelled();
+          continue;
+        }
         await session.channel!.send(
           RTCDataChannelMessage(
             jsonEncode({
@@ -1957,13 +2221,27 @@ class InternetP2PService {
           ),
         );
 
+        var cancelled = false;
         while (true) {
+          if (_cancelledBatchIds.contains(batchId)) {
+            cancelled = true;
+            break;
+          }
+          await waitIfPaused();
+          if (_cancelledBatchIds.contains(batchId)) {
+            cancelled = true;
+            break;
+          }
           final chunk = await bridge.readShareItemChunk(
             uriOrPath: item.uriOrPath,
             packageName: item.packageName,
             offset: offset,
             length: 16384,
           );
+          if (_cancelledBatchIds.contains(batchId)) {
+            cancelled = true;
+            break;
+          }
           if (!chunk.ok) {
             throw Exception(chunk.error ?? 'Failed to read ${item.name}');
           }
@@ -1973,7 +2251,15 @@ class InternetP2PService {
           if (chunk.eof || chunk.bytes.isEmpty) break;
 
           while ((session.channel!.bufferedAmount ?? 0) > 1024 * 1024) {
+            if (_cancelledBatchIds.contains(batchId)) {
+              cancelled = true;
+              break;
+            }
             await Future<void>.delayed(const Duration(milliseconds: 25));
+          }
+          if (cancelled || _cancelledBatchIds.contains(batchId)) {
+            cancelled = true;
+            break;
           }
           await session.channel!.send(
             RTCDataChannelMessage.fromBinary(chunk.bytes),
@@ -1986,26 +2272,31 @@ class InternetP2PService {
           final speed = elapsedSec > 0.05 ? (sentBytes / elapsedSec).round() : 0;
           final progress =
               totalSize > 0 ? (sentBytes / totalSize).clamp(0.0, 1.0) : 0.0;
-          onTransferProgress(
-            TransferProgress(
-              batchId: batchId,
-              direction: 'send',
-              peerName: peer.name,
-              peerIp: peer.ip,
-              status: 'transferring',
-              itemName: item.name,
-              itemIndex: i,
-              itemCount: items.length,
-              bytesTransferred: sentBytes,
-              totalBytes: totalSize,
-              progress: progress,
-              speedBps: speed,
-              etaSeconds: speed > 0 && totalSize > sentBytes
-                  ? ((totalSize - sentBytes) ~/ speed)
-                  : 0,
-              verified: false,
-            ),
+          final snap = TransferProgress(
+            batchId: batchId,
+            direction: 'send',
+            peerName: peer.name,
+            peerIp: peer.ip,
+            status: 'transferring',
+            itemName: item.name,
+            itemIndex: i,
+            itemCount: items.length,
+            bytesTransferred: sentBytes,
+            totalBytes: totalSize,
+            progress: progress,
+            speedBps: speed,
+            etaSeconds: speed > 0 && totalSize > sentBytes
+                ? ((totalSize - sentBytes) ~/ speed)
+                : 0,
+            verified: false,
           );
+          _activeSendSnapshots[batchId] = snap;
+          onTransferProgress(snap);
+        }
+
+        if (cancelled) {
+          await emitCancelled();
+          continue;
         }
 
         await session.channel!.send(
@@ -2065,6 +2356,12 @@ class InternetP2PService {
           ),
         );
         onNotice('WebRTC send failed: $e', isError: true);
+      } finally {
+        _activeSendSessions.remove(batchId);
+        _activeSendSnapshots.remove(batchId);
+        _cancelledBatchIds.remove(batchId);
+        _pausedBatchIds.remove(batchId);
+        _resumeWaiters.remove(batchId)?.complete();
       }
     }
   }
@@ -2245,6 +2542,9 @@ class InternetP2PService {
         );
         break;
       case 'file_meta':
+        final metaBatchId = (data['batchId'] as String?) ??
+            'rtc_${DateTime.now().microsecondsSinceEpoch}';
+        if (_cancelledBatchIds.contains(metaBatchId)) return;
         final name = (data['name'] as String?) ?? 'file';
         final mime = (data['mimeType'] as String?) ?? 'application/octet-stream';
         final tempPath = await bridge.createWebRtcIncomingFile(
@@ -2253,8 +2553,7 @@ class InternetP2PService {
         );
         if (tempPath == null) return;
         session.incomingFile = _IncomingWebRtcFile(
-          batchId: (data['batchId'] as String?) ??
-              'rtc_${DateTime.now().microsecondsSinceEpoch}',
+          batchId: metaBatchId,
           name: name,
           mimeType: mime,
           kind: (data['kind'] as String?) ?? 'file',
@@ -2263,11 +2562,119 @@ class InternetP2PService {
           peerName: session.name,
           peerIp: peerIp,
         );
+        _activeReceiveSessions[metaBatchId] = session;
+        break;
+      case 'file_pause':
+        final pauseBatchId = (data['batchId'] as String?) ?? '';
+        if (pauseBatchId.isNotEmpty) {
+          _pausedBatchIds.add(pauseBatchId);
+          final incoming = session.incomingFile;
+          if (incoming != null && incoming.batchId == pauseBatchId) {
+            onTransferProgress(
+              TransferProgress(
+                batchId: incoming.batchId,
+                direction: 'receive',
+                peerName: incoming.peerName,
+                peerIp: incoming.peerIp,
+                status: 'paused',
+                itemName: incoming.name,
+                itemIndex: 0,
+                itemCount: 1,
+                bytesTransferred: incoming.receivedBytes,
+                totalBytes: incoming.totalSize,
+                progress: incoming.totalSize > 0
+                    ? (incoming.receivedBytes / incoming.totalSize)
+                        .clamp(0.0, 1.0)
+                    : 0.0,
+                speedBps: 0,
+                etaSeconds: 0,
+                verified: false,
+              ),
+            );
+          }
+        }
+        break;
+      case 'file_resume':
+        final resumeBatchId = (data['batchId'] as String?) ?? '';
+        if (resumeBatchId.isNotEmpty) {
+          _pausedBatchIds.remove(resumeBatchId);
+          final waiter = _resumeWaiters.remove(resumeBatchId);
+          if (waiter != null && !waiter.isCompleted) {
+            waiter.complete();
+          }
+          final incoming = session.incomingFile;
+          if (incoming != null && incoming.batchId == resumeBatchId) {
+            onTransferProgress(
+              TransferProgress(
+                batchId: incoming.batchId,
+                direction: 'receive',
+                peerName: incoming.peerName,
+                peerIp: incoming.peerIp,
+                status: 'transferring',
+                itemName: incoming.name,
+                itemIndex: 0,
+                itemCount: 1,
+                bytesTransferred: incoming.receivedBytes,
+                totalBytes: incoming.totalSize,
+                progress: incoming.totalSize > 0
+                    ? (incoming.receivedBytes / incoming.totalSize)
+                        .clamp(0.0, 1.0)
+                    : 0.0,
+                speedBps: 0,
+                etaSeconds: 0,
+                verified: false,
+              ),
+            );
+          }
+        }
+        break;
+      case 'file_cancel':
+        final cancelBatchId = (data['batchId'] as String?) ?? '';
+        if (cancelBatchId.isNotEmpty) {
+          _cancelledBatchIds.add(cancelBatchId);
+          _pausedBatchIds.remove(cancelBatchId);
+          _activeReceiveSessions.remove(cancelBatchId);
+          final waiter = _resumeWaiters.remove(cancelBatchId);
+          if (waiter != null && !waiter.isCompleted) {
+            waiter.complete();
+          }
+          final incoming = session.incomingFile;
+          if (incoming != null && incoming.batchId == cancelBatchId) {
+            session.incomingFile = null;
+            try {
+              final f = File(incoming.tempPath);
+              if (await f.exists()) await f.delete();
+            } catch (_) {}
+            onTransferProgress(
+              TransferProgress(
+                batchId: incoming.batchId,
+                direction: 'receive',
+                peerName: incoming.peerName,
+                peerIp: incoming.peerIp,
+                status: 'cancelled',
+                itemName: incoming.name,
+                itemIndex: 0,
+                itemCount: 1,
+                bytesTransferred: incoming.receivedBytes,
+                totalBytes: incoming.totalSize,
+                progress: incoming.totalSize > 0
+                    ? (incoming.receivedBytes / incoming.totalSize)
+                        .clamp(0.0, 1.0)
+                    : 0.0,
+                speedBps: 0,
+                etaSeconds: 0,
+                verified: false,
+              ),
+            );
+          }
+        }
         break;
       case 'file_end':
         final incoming = session.incomingFile;
         session.incomingFile = null;
         if (incoming == null) return;
+        _activeReceiveSessions.remove(incoming.batchId);
+        _pausedBatchIds.remove(incoming.batchId);
         final saved = await bridge.commitWebRtcIncomingFile(
           tempPath: incoming.tempPath,
           name: incoming.name,
