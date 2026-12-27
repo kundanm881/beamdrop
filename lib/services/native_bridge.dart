@@ -166,6 +166,27 @@ class NativeBridge {
     );
   }
 
+  Future<Uint8List?> getMediaThumbnail({
+    required String path,
+    required String mimeType,
+    required String name,
+    int maxSize = 512,
+  }) async {
+    try {
+      return await _method.invokeMethod<Uint8List>(
+        'getMediaThumbnail',
+        {
+          'path': path,
+          'mimeType': mimeType,
+          'name': name,
+          'maxSize': maxSize,
+        },
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<List<ShareItem>> pickFiles({
     String mimeType = '*/*',
     bool multiple = true,

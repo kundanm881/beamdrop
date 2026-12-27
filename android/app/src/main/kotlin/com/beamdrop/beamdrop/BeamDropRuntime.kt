@@ -76,6 +76,7 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         private set
 
     val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
+    val mediaThumbnails: MediaThumbnailHelper = MediaThumbnailHelper(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
     val discoveryManager: DeviceDiscoveryManager
     val transferEngine: TransferEngine

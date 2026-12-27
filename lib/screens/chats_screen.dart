@@ -521,20 +521,12 @@ class ChatsScreen extends GetView<AppController> {
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
-              leading: const Icon(Icons.chat_bubble_outline_rounded),
-              title: const Text('Delete chat'),
-              subtitle: Text('Clear all messages with ${peer.name}'),
+              leading: const Icon(Icons.delete_outline_rounded),
+              title: const Text('Delete chat & files'),
+              subtitle: Text('Clear messages and shared files with ${peer.name}'),
               onTap: () {
                 Navigator.of(ctx).pop();
                 controller.clearChat(peer.ip);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.folder_delete_outlined),
-              title: const Text('Delete shared files'),
-              subtitle: Text('Remove file history with ${peer.name}'),
-              onTap: () {
-                Navigator.of(ctx).pop();
                 controller.deleteTransfersForPeer(peer.ip);
               },
             ),

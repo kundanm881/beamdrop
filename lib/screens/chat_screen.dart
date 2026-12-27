@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/models.dart';
 import '../state/app_controller.dart';
 import '../utils/formatters.dart';
+import '../widgets/image_preview_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.peer});
@@ -358,12 +359,250 @@ class _ChatScreenState extends State<ChatScreen> {
     return 'FILE';
   }
 
+  bool _isImageRecord(TransferRecord r) {
+    final lower = r.itemName.toLowerCase();
+    return r.mimeType.startsWith('image/') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.bmp') ||
+        lower.endsWith('.heic');
+  }
+
+  bool _isVideoRecord(TransferRecord r) {
+    final lower = r.itemName.toLowerCase();
+    return r.mimeType.startsWith('video/') ||
+        lower.endsWith('.mp4') ||
+        lower.endsWith('.mkv') ||
+        lower.endsWith('.mov') ||
+        lower.endsWith('.webm') ||
+        lower.endsWith('.avi');
+  }
+
+  bool _isPdfRecord(TransferRecord r) {
+    return r.mimeType == 'application/pdf' ||
+        r.itemName.toLowerCase().endsWith('.pdf');
+  }
+
   Widget _buildTransferBubble(BuildContext context, TransferRecord record) {
     final scheme = Theme.of(context).colorScheme;
     final isSent = record.direction == 'sent';
     final isFailed = record.status == 'failed' ||
         record.status == 'declined' ||
         record.status == 'cancelled';
+    final canOpen = !isFailed &&
+        record.savedPath != null &&
+        record.savedPath!.isNotEmpty;
+
+    final isImage = _isImageRecord(record);
+    final isVideo = _isVideoRecord(record);
+    final isPdf = _isPdfRecord(record);
+
+    if (canOpen && (isImage || isVideo)) {
+      final thumbRx = _controller.thumbnailObservableFor(record);
+      return Align(
+        alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.72,
+          ),
+          child: Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: isSent ? scheme.primary : scheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.only(
+                topLeft: const Radius.circular(18),
+                topRight: const Radius.circular(18),
+                bottomLeft: Radius.circular(isSent ? 18 : 4),
+                bottomRight: Radius.circular(isSent ? 4 : 18),
+              ),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: () {
+                    if (isImage) {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => ImagePreviewScreen(
+                            record: record,
+                            controller: _controller,
+                            initialBytes: thumbRx.value,
+                          ),
+                        ),
+                      );
+                    } else {
+                      unawaited(_controller.openHistoryRecord(record));
+                    }
+                  },
+                  onLongPress: () => _showTransferActions(context, record),
+                  child: Stack(
+                    children: [
+                      Obx(() {
+                        final bytes = thumbRx.value;
+                        if (bytes != null && bytes.isNotEmpty) {
+                          return Image.memory(
+                            bytes,
+                            width: double.infinity,
+                            height: 205,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          );
+                        }
+                        return Container(
+                          width: double.infinity,
+                          height: 140,
+                          color: isSent
+                              ? Colors.black.withValues(alpha: 0.16)
+                              : scheme.surface.withValues(alpha: 0.7),
+                          alignment: Alignment.center,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                isVideo
+                                    ? Icons.videocam_rounded
+                                    : Icons.image_rounded,
+                                size: 36,
+                                color: isSent
+                                    ? scheme.onPrimary.withValues(alpha: 0.85)
+                                    : scheme.primary,
+                              ),
+                              const SizedBox(height: 6),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Text(
+                                  record.itemName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: isSent
+                                        ? scheme.onPrimary
+                                        : scheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                      if (isVideo)
+                        Positioned.fill(
+                          child: Center(
+                            child: Container(
+                              width: 48,
+                              height: 48,
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.52),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(
+                                Icons.play_arrow_rounded,
+                                color: Colors.white,
+                                size: 30,
+                              ),
+                            ),
+                          ),
+                        ),
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(8, 18, 8, 6),
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.bottomCenter,
+                              end: Alignment.topCenter,
+                              colors: [
+                                Color(0xAA000000),
+                                Colors.transparent,
+                              ],
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              if (isVideo)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.videocam_rounded,
+                                        size: 11,
+                                        color: Colors.white,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        formatBytes(record.size),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                Text(
+                                  formatBytes(record.size),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              const Spacer(),
+                              Text(
+                                _formatClock(record.timestampMs),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              if (isSent) ...[
+                                const SizedBox(width: 3),
+                                Icon(
+                                  record.verified
+                                      ? Icons.done_all_rounded
+                                      : Icons.done_rounded,
+                                  size: 13,
+                                  color: Colors.white,
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     final isApk = isInstallableApk(record.kind, record.mimeType, record.itemName);
     final accent = accentForItem(
       record.kind,
@@ -387,9 +626,8 @@ class _ChatScreenState extends State<ChatScreen> {
             ? scheme.onErrorContainer.withValues(alpha: 0.85)
             : scheme.onPrimary.withValues(alpha: 0.8))
         : scheme.onSurfaceVariant;
-    final canOpen = !isFailed &&
-        record.savedPath != null &&
-        record.savedPath!.isNotEmpty;
+    final pdfThumbRx =
+        (canOpen && isPdf) ? _controller.thumbnailObservableFor(record) : null;
 
     return Align(
       alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
@@ -416,89 +654,112 @@ class _ChatScreenState extends State<ChatScreen> {
               Material(
                 color: innerColor,
                 borderRadius: BorderRadius.circular(12),
+                clipBehavior: Clip.antiAlias,
                 child: InkWell(
                   borderRadius: BorderRadius.circular(12),
                   onTap: canOpen
                       ? () => unawaited(_controller.openHistoryRecord(record))
                       : null,
                   onLongPress: () => _showTransferActions(context, record),
-                  child: Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            color: isSent
-                                ? Colors.white.withValues(alpha: 0.18)
-                                : accent.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Icon(
-                            iconForItem(
-                              record.kind,
-                              record.mimeType,
-                              record.itemName,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (pdfThumbRx != null)
+                        Obx(() {
+                          final bytes = pdfThumbRx.value;
+                          if (bytes == null || bytes.isEmpty) {
+                            return const SizedBox.shrink();
+                          }
+                          return Container(
+                            height: 118,
+                            color: Colors.white,
+                            child: Image.memory(
+                              bytes,
+                              fit: BoxFit.cover,
+                              alignment: Alignment.topCenter,
+                              gaplessPlayback: true,
                             ),
-                            color: isSent ? textColor : accent,
-                            size: 22,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                record.itemName,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: textColor,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 13.5,
-                                ),
+                          );
+                        }),
+                      Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                color: isSent
+                                    ? Colors.white.withValues(alpha: 0.18)
+                                    : accent.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(10),
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '${formatBytes(record.size)} · ${_fileTypeLabel(record.kind, record.itemName)}'
-                                '${record.verified ? ' · Verified' : ''}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: metaColor,
-                                  fontSize: 11,
+                              child: Icon(
+                                iconForItem(
+                                  record.kind,
+                                  record.mimeType,
+                                  record.itemName,
+                                ),
+                                color: isSent ? textColor : accent,
+                                size: 22,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    record.itemName,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: textColor,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${formatBytes(record.size)} · ${_fileTypeLabel(record.kind, record.itemName)}'
+                                    '${record.verified ? ' · Verified' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: metaColor,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (canOpen) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isSent
+                                      ? Colors.white.withValues(alpha: 0.22)
+                                      : scheme.primary.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Text(
+                                  isApk ? 'Install' : 'Open',
+                                  style: TextStyle(
+                                    color: isSent ? textColor : scheme.primary,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
                                 ),
                               ),
                             ],
-                          ),
+                          ],
                         ),
-                        if (canOpen) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: isSent
-                                  ? Colors.white.withValues(alpha: 0.22)
-                                  : scheme.primary.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: Text(
-                              isApk ? 'Install' : 'Open',
-                              style: TextStyle(
-                                color: isSent ? textColor : scheme.primary,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),

@@ -40,6 +40,10 @@ class AppController extends GetxController {
   final Map<String, Rxn<Uint8List>> _iconObservables = {};
   final Set<String> _fetchingIcons = {};
 
+  // Per-file reactive preview thumbnail slots for WhatsApp-style chat previews.
+  final Map<String, Rxn<Uint8List>> _thumbObservables = {};
+  final Set<String> _fetchingThumbs = {};
+
   final stagedItems = <ShareItem>[].obs;
   final selectedAppPackages = <String>{}.obs;
   final activeTransfers = <String, TransferProgress>{}.obs;
@@ -486,6 +490,39 @@ class AppController extends GetxController {
       });
     }
     return rx;
+  }
+
+  Rxn<Uint8List> thumbnailObservableFor(TransferRecord record) {
+    final path = record.savedPath ?? '';
+    final key = path;
+    final rx = _thumbObservables.putIfAbsent(key, () => Rxn<Uint8List>());
+    if (path.isNotEmpty && rx.value == null && _fetchingThumbs.add(key)) {
+      _bridge
+          .getMediaThumbnail(
+            path: path,
+            mimeType: record.mimeType,
+            name: record.itemName,
+          )
+          .then((bytes) {
+        if (bytes != null && bytes.isNotEmpty) {
+          rx.value = bytes;
+        }
+      }).catchError((_) {
+        // Leave clean fallback card
+      });
+    }
+    return rx;
+  }
+
+  Future<Uint8List?> loadFullImageBytes(TransferRecord record) async {
+    final path = record.savedPath;
+    if (path == null || path.isEmpty) return null;
+    return _bridge.getMediaThumbnail(
+      path: path,
+      mimeType: record.mimeType,
+      name: record.itemName,
+      maxSize: 1440,
+    );
   }
 
   bool isAppSelected(String packageName) =>

@@ -716,8 +716,7 @@ void main() {
       // Long-press conversation card in default Chats tab
       await tester.longPress(find.text('Pixel 9'));
       await tester.pumpAndSettle();
-      expect(find.text('Delete chat'), findsOneWidget);
-      expect(find.text('Delete shared files'), findsOneWidget);
+      expect(find.text('Delete chat & files'), findsOneWidget);
       expect(find.text('Remove connection'), findsOneWidget);
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
@@ -734,6 +733,124 @@ void main() {
       await tester.tap(find.text('Create Group'));
       await tester.pumpAndSettle();
       expect(find.text('Team Share created'), findsOneWidget);
+    });
+
+    testWidgets('shows image preview bubble in chat and opens fullscreen viewer',
+        (WidgetTester tester) async {
+      // Valid 1x1 transparent PNG
+      final pngBytes = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]);
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (call) async {
+        switch (call.method) {
+          case 'getMediaThumbnail':
+            return pngBytes;
+          case 'getDeviceInfo':
+            return {
+              'id': 'test-device',
+              'name': 'Test Phone',
+              'port': 45454,
+              'primaryIp': '192.168.1.20',
+              'addresses': [
+                {'ip': '192.168.1.20', 'interface': 'wlan0', 'kind': 'wifi'},
+              ],
+              'connectionUri': 'beamdrop://connect?ip=192.168.1.20&port=45454',
+              'autoAccept': false,
+              'model': 'TestModel',
+              'manufacturer': 'Google',
+              'androidVersion': '15',
+              'sdkInt': 35,
+              'wifiDirect': {
+                'supported': true,
+                'enabled': true,
+                'connected': false,
+                'isGroupOwner': false,
+              },
+            };
+          case 'getPermissions':
+          case 'requestPermissions':
+            return {
+              'nearbyDevices': true,
+              'storage': true,
+              'notifications': true,
+              'installPackages': true,
+              'sdkInt': 35,
+              'allCoreGranted': true,
+            };
+          case 'getPeers':
+          case 'getHistory':
+          case 'getInstalledApps':
+          case 'consumePendingSharedItems':
+          case 'consumePendingChatMessages':
+            return <dynamic>[];
+          case 'consumePendingOpenChat':
+            return null;
+          case 'getWifiDirectState':
+            return {
+              'supported': true,
+              'enabled': true,
+              'connected': false,
+              'isGroupOwner': false,
+            };
+          default:
+            return true;
+        }
+      });
+
+      final controller = AppController();
+      await tester.pumpWidget(BeamDropApp(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      controller.peers.add(
+        const PeerDevice(
+          id: 'p1',
+          name: 'Pixel 9',
+          ip: '192.168.1.42',
+          port: 45454,
+          transport: 'lan',
+          status: 'connected',
+        ),
+      );
+      controller.history.add(
+        const TransferRecord(
+          id: 'img1',
+          batchId: 'b1',
+          direction: 'received',
+          peerName: 'Pixel 9',
+          peerIp: '192.168.1.42',
+          itemName: 'sunset.jpg',
+          kind: 'file',
+          size: 204800,
+          mimeType: 'image/jpeg',
+          savedPath: 'content://media/external/downloads/12',
+          status: 'completed',
+          sha256: 'abc',
+          verified: true,
+          timestampMs: 1700000010000,
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.text('Pixel 9'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(Image), findsOneWidget);
+      await tester.tap(find.byType(Image));
+      await tester.pumpAndSettle();
+
+      expect(find.text('sunset.jpg'), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
     });
   });
 }

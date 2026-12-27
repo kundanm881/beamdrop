@@ -236,6 +236,17 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+            "getMediaThumbnail" -> {
+                val path = call.argument<String>("path") ?: ""
+                val mime = call.argument<String>("mimeType") ?: ""
+                val name = call.argument<String>("name") ?: ""
+                val maxSize = (call.argument<Number>("maxSize"))?.toInt() ?: 512
+                iconExecutor.execute {
+                    val bytes = runtime.mediaThumbnails.getThumbnailBytes(path, mime, name, maxSize)
+                    runOnUiThread { result.success(bytes) }
+                }
+            }
+
             "pickFiles" -> {
                 val mimeType = call.argument<String>("mimeType") ?: "*/*"
                 val multiple = call.argument<Boolean>("multiple") ?: true
