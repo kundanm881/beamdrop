@@ -143,7 +143,10 @@ beamdrop/
 ## Download & Install
 
 1. Open the [**Releases**](https://github.com/kundanm881/beamdrop/releases) page.
-2. Download the latest `BeamDrop-v1.0.0-release.apk`.
+2. Download the APK matching your device:
+   - **`BeamDrop-v1.0.0-arm64-v8a.apk`** *(36.5 MB — recommended for most modern Android phones)*
+   - **`BeamDrop-v1.0.0-armeabi-v7a.apk`** *(27.5 MB — older 32-bit Android phones)*
+   - **`BeamDrop-v1.0.0-x86_64.apk`** *(42.4 MB — emulators / x86_64 devices)*
 3. Install it on your Android device (allow **Install unknown apps** if prompted).
 4. Grant Nearby Devices, Storage/Media, and Notification permissions on first launch.
 
