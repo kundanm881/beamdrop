@@ -91,39 +91,41 @@ class _RadarWidgetState extends State<RadarWidget>
                     },
                   ),
                 ),
-                // Center local device node
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 60,
-                      height: 60,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            scheme.primary,
-                            scheme.tertiary,
-                          ],
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: scheme.primary.withValues(alpha: 0.35),
-                            blurRadius: 18,
-                            spreadRadius: 2,
-                          ),
-                        ],
-                      ),
-                      child: Icon(
-                        Icons.wifi_tethering_rounded,
-                        color: scheme.onPrimary,
-                        size: 30,
-                      ),
+                // Center local device icon (aligned to exact radar center)
+                Container(
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        scheme.primary,
+                        scheme.tertiary,
+                      ],
                     ),
-                    const SizedBox(height: 6),
-                    Container(
+                    boxShadow: [
+                      BoxShadow(
+                        color: scheme.primary.withValues(alpha: 0.35),
+                        blurRadius: 18,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    Icons.wifi_tethering_rounded,
+                    color: scheme.onPrimary,
+                    size: 30,
+                  ),
+                ),
+                // Device name label positioned below center without offsetting the icon
+                Positioned(
+                  top: center.dy + 36,
+                  left: 16,
+                  right: 16,
+                  child: Center(
+                    child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
                         vertical: 3,
@@ -144,7 +146,7 @@ class _RadarWidgetState extends State<RadarWidget>
                             ),
                       ),
                     ),
-                  ],
+                  ),
                 ),
                 // Positioned peer bubbles
                 for (var i = 0; i < visiblePeers.length; i++)

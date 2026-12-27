@@ -1,0 +1,232 @@
+package com.beamdrop.beamdrop
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import java.util.UUID
+import java.util.concurrent.Executors
+
+/**
+ * Process-scoped owner for BeamDrop's TCP server, discovery manager, app browser,
+ * and chat notification helper so they outlive Activity recreation while
+ * [BeamDropService] keeps the process alive in the foreground.
+ */
+class BeamDropRuntime private constructor(private val appContext: Context) {
+
+    companion object {
+        @Volatile
+        private var instance: BeamDropRuntime? = null
+
+        fun get(context: Context): BeamDropRuntime {
+            val existing = instance
+            if (existing != null) return existing
+            return synchronized(this) {
+                instance ?: BeamDropRuntime(context.applicationContext).also {
+                    instance = it
+                }
+            }
+        }
+
+        fun peek(): BeamDropRuntime? = instance
+
+        fun shutdownIfIdle() {
+            synchronized(this) {
+                instance?.shutdown()
+                instance = null
+            }
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val backgroundExecutor = Executors.newSingleThreadExecutor()
+
+    val prefs: SharedPreferences =
+        appContext.getSharedPreferences(BeamProtocol.PREFS_NAME, Context.MODE_PRIVATE)
+
+    val deviceId: String = prefs.getString(BeamProtocol.KEY_DEVICE_ID, null) ?: run {
+        val generated = UUID.randomUUID().toString()
+        prefs.edit().putString(BeamProtocol.KEY_DEVICE_ID, generated).apply()
+        generated
+    }
+
+    @Volatile
+    var deviceName: String = run {
+        val defaultName =
+            "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+                .trim()
+                .ifBlank { "Android Device" }
+        prefs.getString(BeamProtocol.KEY_DEVICE_NAME, defaultName) ?: defaultName
+    }
+        private set
+
+    val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
+    val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
+    val discoveryManager: DeviceDiscoveryManager
+    val transferEngine: TransferEngine
+
+    @Volatile
+    var isUiResumed: Boolean = false
+
+    @Volatile
+    var activeChatPeerIp: String? = null
+
+    @Volatile
+    private var uiEventListener: ((String, Map<String, Any?>) -> Unit)? = null
+
+    @Volatile
+    private var serviceStateListener: ((String) -> Unit)? = null
+
+    private val pendingChatMessages = mutableListOf<Map<String, Any?>>()
+    private var serverStarted = false
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    init {
+        discoveryManager = DeviceDiscoveryManager(
+            context = appContext,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            onEvent = ::dispatchEvent
+        )
+        transferEngine = TransferEngine(
+            context = appContext,
+            prefs = prefs,
+            appBrowser = appBrowser,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            onEvent = ::dispatchEvent,
+            onTransferStateActive = ::setTransferLocksActive
+        )
+        ensureServerStarted()
+    }
+
+    fun isBackgroundEnabled(): Boolean =
+        prefs.getBoolean(BeamProtocol.KEY_BACKGROUND_ENABLED, true)
+
+    fun setBackgroundEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(BeamProtocol.KEY_BACKGROUND_ENABLED, enabled).apply()
+    }
+
+    fun ensureServerStarted() {
+        synchronized(this) {
+            if (serverStarted) return
+            serverStarted = true
+        }
+        backgroundExecutor.execute {
+            val port = transferEngine.startServer()
+            discoveryManager.setServerPort(port)
+            discoveryManager.startAdvertisingOnly()
+            serviceStateListener?.invoke("Listening for files & chat on port $port")
+        }
+    }
+
+    fun updateDeviceName(rawName: String): String {
+        val updated = rawName.trim().ifBlank { deviceName }
+        deviceName = updated
+        prefs.edit().putString(BeamProtocol.KEY_DEVICE_NAME, updated).apply()
+        discoveryManager.updateDeviceName(updated)
+        transferEngine.updateDeviceName(updated)
+        return updated
+    }
+
+    fun attachUiListener(listener: ((String, Map<String, Any?>) -> Unit)?) {
+        uiEventListener = listener
+    }
+
+    fun attachServiceStateListener(listener: ((String) -> Unit)?) {
+        serviceStateListener = listener
+    }
+
+    fun consumePendingChatMessages(): List<Map<String, Any?>> {
+        return synchronized(pendingChatMessages) {
+            val copy = pendingChatMessages.toList()
+            pendingChatMessages.clear()
+            copy
+        }
+    }
+
+    fun dispatchEvent(type: String, payload: Map<String, Any?>) {
+        if (type == "chatMessage") {
+            val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
+            val peerName = (payload["peerName"] as? String) ?: peerIp
+            val peerPort =
+                (payload["peerPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT
+            val text = (payload["text"] as? String) ?: ""
+            val ts = (payload["timestampMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+            val viewingThisChat = isUiResumed && activeChatPeerIp == peerIp
+            if (!viewingThisChat && peerIp.isNotEmpty() && text.isNotEmpty()) {
+                chatNotifications.showChatNotification(peerIp, peerName, peerPort, text, ts)
+            }
+            if (uiEventListener == null) {
+                synchronized(pendingChatMessages) {
+                    pendingChatMessages.add(payload)
+                }
+            }
+        } else if (type == "transferProgress") {
+            val status = payload["status"] as? String
+            val itemName = (payload["itemName"] as? String) ?: "file"
+            val peerName = (payload["peerName"] as? String) ?: "device"
+            if (status == "transferring") {
+                val direction = payload["direction"] as? String
+                val verb = if (direction == "send") "Sending" else "Receiving"
+                serviceStateListener?.invoke("$verb $itemName · $peerName")
+            } else if (status == "completed" || status == "failed" || status == "cancelled" || status == "declined") {
+                serviceStateListener?.invoke(
+                    "Listening for files & chat on port ${transferEngine.listeningPort}"
+                )
+            }
+        }
+
+        val listener = uiEventListener ?: return
+        mainHandler.post { listener(type, payload) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setTransferLocksActive(active: Boolean) {
+        try {
+            if (active) {
+                if (wakeLock == null) {
+                    val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                    wakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "BeamDrop::TransferWakeLock"
+                    )
+                }
+                if (wakeLock?.isHeld == false) {
+                    wakeLock?.acquire(15 * 60 * 1000L)
+                }
+                if (wifiLock == null) {
+                    val wm = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(lockMode, "BeamDrop::TransferWifiLock")
+                }
+                if (wifiLock?.isHeld == false) {
+                    wifiLock?.acquire()
+                }
+            } else {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+            }
+        } catch (_: Exception) {
+            // Safe guard for lock operations
+        }
+    }
+
+    private fun shutdown() {
+        setTransferLocksActive(false)
+        uiEventListener = null
+        serviceStateListener = null
+        discoveryManager.destroy()
+        transferEngine.destroy()
+        backgroundExecutor.shutdownNow()
+    }
+}

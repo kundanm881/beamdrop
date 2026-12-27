@@ -1,10 +1,13 @@
 import 'package:beamdrop/main.dart';
 import 'package:beamdrop/models/models.dart';
+import 'package:beamdrop/state/app_controller.dart';
 import 'package:beamdrop/utils/formatters.dart';
+import 'package:beamdrop/widgets/radar_widget.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -50,6 +53,36 @@ void main() {
         isFalse,
       );
     });
+
+    test('parseConnectionCode parses BeamDrop URIs and IP strings', () {
+      final fromUri = parseConnectionCode(
+        'beamdrop://connect?ip=192.168.1.42&port=45455&name=Pixel+9&id=abc-123',
+      );
+      expect(fromUri, isNotNull);
+      expect(fromUri!.ip, '192.168.1.42');
+      expect(fromUri.port, 45455);
+      expect(fromUri.name, 'Pixel 9');
+      expect(fromUri.id, 'abc-123');
+
+      final fromHostPort = parseConnectionCode('192.168.1.42:50000');
+      expect(fromHostPort, isNotNull);
+      expect(fromHostPort!.ip, '192.168.1.42');
+      expect(fromHostPort.port, 50000);
+      expect(fromHostPort.name, '192.168.1.42');
+
+      final fromIp = parseConnectionCode('10.0.0.8');
+      expect(fromIp, isNotNull);
+      expect(fromIp!.ip, '10.0.0.8');
+      expect(fromIp.port, 45454);
+
+      expect(parseConnectionCode(''), isNull);
+      expect(parseConnectionCode('https://example.com'), isNull);
+      expect(
+        parseConnectionCode('beamdrop://connect?ip=0.0.0.0&port=45454'),
+        isNull,
+      );
+      expect(parseConnectionCode('192.168.1.42:99999'), isNull);
+    });
   });
 
   group('Models serialization', () {
@@ -94,6 +127,24 @@ void main() {
       });
       expect(lan.canSendDirectly, isTrue);
       expect(p2pPending.canSendDirectly, isFalse);
+    });
+
+    test('ChatMessage parses maps and updates status via copyWith', () {
+      final msg = ChatMessage.fromMap({
+        'id': 'm1',
+        'peerIp': '192.168.1.10',
+        'peerName': 'Pixel',
+        'peerPort': 45454,
+        'text': 'Hello!',
+        'direction': 'sent',
+        'timestampMs': 1700000000000,
+        'status': 'sending',
+      });
+      expect(msg.isSent, isTrue);
+      expect(msg.status, 'sending');
+      final sent = msg.copyWith(status: 'sent');
+      expect(sent.status, 'sent');
+      expect(sent.text, 'Hello!');
     });
   });
 
@@ -166,7 +217,7 @@ void main() {
           .setMockMethodCallHandler(eventChannel, null);
     });
 
-    testWidgets('renders 4 navigation tabs and switches screens',
+    testWidgets('renders 3 navigation tabs and switches screens',
         (WidgetTester tester) async {
       await tester.pumpWidget(const BeamDropApp());
       await tester.pump();
@@ -174,23 +225,214 @@ void main() {
 
       expect(find.text('BeamDrop'), findsOneWidget);
       expect(find.text('Nearby'), findsOneWidget);
-      expect(find.text('Send'), findsOneWidget);
-      expect(find.text('Transfers'), findsOneWidget);
+      expect(find.text('Chats'), findsOneWidget);
       expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('Send'), findsNothing);
+      expect(find.text('Transfers'), findsNothing);
+      expect(find.byType(SegmentedButton<String>), findsNothing);
 
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.text('Chats'));
       await tester.pump();
-      expect(find.text('Send Files & Apps'), findsOneWidget);
+      expect(find.text('No chats yet'), findsOneWidget);
 
       await tester.tap(find.text('Settings'));
       await tester.pump();
       expect(find.text('Device & Receiving'), findsOneWidget);
+      expect(find.text('Run in background'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Kotlin Connection Engine'),
         200,
         scrollable: find.byType(Scrollable).last,
       );
       expect(find.text('Kotlin Connection Engine'), findsOneWidget);
+    });
+
+    testWidgets('tapping QR icon shows connection QR code and scan button',
+        (WidgetTester tester) async {
+      await tester.pumpWidget(const BeamDropApp());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.byIcon(Icons.qr_code_2_rounded));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Connect via QR'), findsOneWidget);
+      expect(find.byType(QrImageView), findsOneWidget);
+      expect(find.text('192.168.1.20:45454'), findsOneWidget);
+      expect(find.text('Scan QR to Connect'), findsOneWidget);
+    });
+
+    testWidgets('radar center icon aligns with radar center',
+        (WidgetTester tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RadarWidget(
+              deviceName: 'My Android Phone',
+              peers: const [],
+              isScanning: false,
+              onPeerTap: (_) {},
+            ),
+          ),
+        ),
+      );
+
+      final radarCenter = tester.getCenter(find.byType(RadarWidget));
+      final iconCenter =
+          tester.getCenter(find.byIcon(Icons.wifi_tethering_rounded));
+      expect(iconCenter.dx, closeTo(radarCenter.dx, 0.5));
+      expect(iconCenter.dy, closeTo(radarCenter.dy, 0.5));
+    });
+
+    testWidgets('opens chat from peer card and sends a message',
+        (WidgetTester tester) async {
+      final sentCalls = <Map<dynamic, dynamic>>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (call) async {
+        switch (call.method) {
+          case 'getDeviceInfo':
+            return {
+              'id': 'test-device',
+              'name': 'Test Phone',
+              'port': 45454,
+              'primaryIp': '192.168.1.20',
+              'addresses': [
+                {'ip': '192.168.1.20', 'interface': 'wlan0', 'kind': 'wifi'},
+              ],
+              'connectionUri': 'beamdrop://connect?ip=192.168.1.20&port=45454',
+              'autoAccept': false,
+              'model': 'TestModel',
+              'manufacturer': 'Google',
+              'androidVersion': '15',
+              'sdkInt': 35,
+              'wifiDirect': {
+                'supported': true,
+                'enabled': true,
+                'connected': false,
+                'isGroupOwner': false,
+              },
+            };
+          case 'getPermissions':
+          case 'requestPermissions':
+            return {
+              'nearbyDevices': true,
+              'storage': true,
+              'notifications': true,
+              'installPackages': true,
+              'sdkInt': 35,
+              'allCoreGranted': true,
+            };
+          case 'getPeers':
+            return [
+              {
+                'id': 'p1',
+                'name': 'Pixel 9',
+                'ip': '192.168.1.42',
+                'port': 45454,
+                'transport': 'lan',
+                'status': 'connected',
+              },
+            ];
+          case 'sendChatMessage':
+            sentCalls.add(Map<dynamic, dynamic>.from(call.arguments as Map));
+            return {'ok': true, 'status': 'received', 'error': null};
+          case 'sendChatRead':
+          case 'sendChatTyping':
+          case 'setActiveChatPeer':
+            return true;
+          case 'consumePendingOpenChat':
+            return null;
+          case 'consumePendingChatMessages':
+          case 'getHistory':
+          case 'getInstalledApps':
+          case 'consumePendingSharedItems':
+            return <dynamic>[];
+          case 'getWifiDirectState':
+            return {
+              'supported': true,
+              'enabled': true,
+              'connected': false,
+              'isGroupOwner': false,
+            };
+          default:
+            return true;
+        }
+      });
+
+      await tester.pumpWidget(const BeamDropApp());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.scrollUntilVisible(
+        find.text('Chat'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
+
+      expect(find.text('Chat'), findsOneWidget);
+      await tester.tap(find.text('Chat'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Start chatting with Pixel 9'), findsOneWidget);
+      expect(find.byTooltip('Attach files or apps'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'Hey there!');
+      await tester.tap(find.byTooltip('Send message'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Hey there!'), findsOneWidget);
+      expect(find.byIcon(Icons.done_all_rounded), findsOneWidget);
+      expect(find.textContaining('Received'), findsOneWidget);
+      expect(sentCalls, hasLength(1));
+      expect(sentCalls.first['targetIp'], '192.168.1.42');
+      expect(sentCalls.first['text'], 'Hey there!');
+    });
+
+    testWidgets('shows read receipt and typing indicator in chat',
+        (WidgetTester tester) async {
+      final controller = AppController();
+      await tester.pumpWidget(BeamDropApp(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      const peer = PeerDevice(
+        id: 'p1',
+        name: 'Pixel 9',
+        ip: '192.168.1.42',
+        port: 45454,
+        transport: 'lan',
+        status: 'connected',
+      );
+      controller.peers.add(peer);
+      controller.chatMessagesByPeer[peer.ip] = [
+        const ChatMessage(
+          id: 'm1',
+          peerIp: '192.168.1.42',
+          peerName: 'Pixel 9',
+          peerPort: 45454,
+          text: 'Did you get this?',
+          direction: 'sent',
+          timestampMs: 1700000000000,
+          status: 'read',
+        ),
+      ];
+      controller.typingByPeer[peer.ip] = true;
+
+      await tester.scrollUntilVisible(
+        find.text('Chat'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
+      await tester.tap(find.text('Chat'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.textContaining('Read'), findsOneWidget);
+      expect(find.text('typing...'), findsOneWidget);
+      expect(find.text('Pixel 9 is typing...'), findsOneWidget);
+      controller.typingByPeer[peer.ip] = false;
+      await tester.pump();
     });
   });
 }

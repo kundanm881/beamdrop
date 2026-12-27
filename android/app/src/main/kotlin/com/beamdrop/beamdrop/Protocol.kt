@@ -27,6 +27,7 @@ object BeamProtocol {
     const val KEY_DEVICE_ID = "device_id"
     const val KEY_DEVICE_NAME = "device_name"
     const val KEY_AUTO_ACCEPT = "auto_accept"
+    const val KEY_BACKGROUND_ENABLED = "background_enabled"
     const val KEY_HISTORY = "transfer_history"
     const val DOWNLOAD_SUBDIR = "BeamDrop"
     const val MAX_HISTORY_ITEMS = 200
@@ -76,6 +77,19 @@ object BeamProtocol {
 
     fun primaryIp(): String {
         return getLocalIpv4Addresses().firstOrNull()?.get("ip") ?: "0.0.0.0"
+    }
+
+    fun normalizeIp(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        var cleaned = raw.trim()
+        val zoneIdx = cleaned.indexOf('%')
+        if (zoneIdx > 0) {
+            cleaned = cleaned.substring(0, zoneIdx)
+        }
+        if (cleaned.startsWith("::ffff:", ignoreCase = true)) {
+            cleaned = cleaned.substring(7)
+        }
+        return cleaned.trim()
     }
 
     fun sanitizeFileName(raw: String): String {

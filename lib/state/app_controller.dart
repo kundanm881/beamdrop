@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart' show Color, Colors, ThemeMode;
 
 import '../models/models.dart';
+import '../screens/chat_screen.dart';
 import '../services/native_bridge.dart';
 import '../widgets/incoming_transfer_dialog.dart';
 
@@ -19,11 +20,12 @@ class AppController extends GetxController {
   final permissions = PermissionState.initial().obs;
   final wifiDirect = WifiDirectState.initial().obs;
 
-  final discoveryMode = 'all'.obs; // 'all', 'lan', 'wifi_direct'
   final lanDiscovering = false.obs;
   final p2pDiscovering = false.obs;
   final serverRunning = true.obs;
   final autoAccept = false.obs;
+  final backgroundEnabled = true.obs;
+  final backgroundServiceRunning = false.obs;
   final themeMode = ThemeMode.system.obs;
 
   final currentTabIndex = 0.obs;
@@ -44,18 +46,16 @@ class AppController extends GetxController {
   final history = <TransferRecord>[].obs;
   final incomingQueue = <IncomingRequest>[].obs;
 
-  String? _shownIncomingBatchId;
+  final chatMessagesByPeer = <String, List<ChatMessage>>{}.obs;
+  final chatUnreadByPeer = <String, int>{}.obs;
+  final typingByPeer = <String, bool>{}.obs;
+  final activeChatPeerIp = Rxn<String>();
+  final chatPeersByIp = <String, PeerDevice>{}.obs;
+  final Map<String, Timer> _typingResetTimers = {};
+  final Set<String> _sentReadIds = {};
+  int _chatCounter = 0;
 
-  List<PeerDevice> get filteredPeers {
-    final mode = discoveryMode.value;
-    if (mode == 'all') return peers;
-    if (mode == 'lan') {
-      return peers
-          .where((p) => p.transport == 'lan' || p.transport == 'manual')
-          .toList();
-    }
-    return peers.where((p) => p.transport == 'wifi_direct').toList();
-  }
+  String? _shownIncomingBatchId;
 
   int get totalStagedBytes =>
       stagedItems.fold<int>(0, (sum, item) => sum + item.size);
@@ -91,6 +91,8 @@ class AppController extends GetxController {
       final info = results[0] as DeviceInfo;
       deviceInfo.value = info;
       autoAccept.value = info.autoAccept;
+      backgroundEnabled.value = info.backgroundEnabled;
+      backgroundServiceRunning.value = info.backgroundServiceRunning;
       permissions.value = results[1] as PermissionState;
       peers.assignAll(results[2] as List<PeerDevice>);
       history.assignAll(results[3] as List<TransferRecord>);
@@ -99,14 +101,23 @@ class AppController extends GetxController {
       final shared = results[5] as List<ShareItem>;
       if (shared.isNotEmpty) {
         addStagedItems(shared);
-        currentTabIndex.value = 1;
-        _showNotice('${shared.length} shared item(s) ready to send');
+        currentTabIndex.value = 0;
+        _showNotice('${shared.length} shared item(s) ready — tap a device to send');
       }
 
       if (!permissions.value.allCoreGranted) {
         permissions.value = await _bridge.requestPermissions();
       }
-      await startDiscovery(mode: discoveryMode.value);
+      await startDiscovery();
+
+      final pendingMessages = await _bridge.consumePendingChatMessages();
+      for (final raw in pendingMessages) {
+        _ingestIncomingChatMessage(raw);
+      }
+      final openChatPayload = await _bridge.consumePendingOpenChat();
+      if (openChatPayload != null) {
+        _openChatFromPayload(openChatPayload);
+      }
     } catch (e) {
       _showNotice('Initialization notice: $e', isError: true);
     }
@@ -133,11 +144,7 @@ class AppController extends GetxController {
               (event.data['p2pDiscovering'] as bool?) ?? p2pDiscovering.value;
         }
         final err = event.data['error'] as String?;
-        final p2pErr = event.data['p2pError'] as String?;
         if (err != null) _showNotice(err, isError: true);
-        if (p2pErr != null && discoveryMode.value == 'wifi_direct') {
-          _showNotice(p2pErr, isError: true);
-        }
         break;
 
       case 'wifiDirectState':
@@ -147,6 +154,15 @@ class AppController extends GetxController {
       case 'serverState':
         serverRunning.value =
             (event.data['running'] as bool?) ?? serverRunning.value;
+        break;
+
+      case 'backgroundServiceState':
+        backgroundServiceRunning.value =
+            (event.data['running'] as bool?) ?? backgroundServiceRunning.value;
+        if (event.data.containsKey('enabled')) {
+          backgroundEnabled.value =
+              (event.data['enabled'] as bool?) ?? backgroundEnabled.value;
+        }
         break;
 
       case 'transferProgress':
@@ -190,9 +206,37 @@ class AppController extends GetxController {
             .toList();
         if (items.isNotEmpty) {
           addStagedItems(items);
-          setTab(1);
-          _showNotice('${items.length} file(s) added from share sheet');
+          setTab(0);
+          _showNotice('${items.length} file(s) ready — tap a device to send');
         }
+        break;
+
+      case 'chatMessage':
+        _ingestIncomingChatMessage(event.data);
+        break;
+
+      case 'chatRead':
+        final peerIp = (event.data['peerIp'] as String?)?.trim() ?? '';
+        final rawIds = (event.data['messageIds'] as List<dynamic>?) ?? const [];
+        final ids = rawIds.whereType<String>().toSet();
+        if (peerIp.isNotEmpty && ids.isNotEmpty) {
+          _markMessagesRead(peerIp, ids);
+        }
+        break;
+
+      case 'chatTyping':
+        final peerIp = (event.data['peerIp'] as String?)?.trim() ?? '';
+        final peerName = (event.data['peerName'] as String?) ?? peerIp;
+        final peerPort = ((event.data['peerPort'] as num?)?.toInt()) ?? 45454;
+        final isTyping = (event.data['isTyping'] as bool?) ?? false;
+        if (peerIp.isNotEmpty) {
+          _rememberChatPeer(peerIp, peerName, peerPort);
+          _setPeerTyping(peerIp, isTyping);
+        }
+        break;
+
+      case 'openChat':
+        _openChatFromPayload(event.data);
         break;
 
       case 'error':
@@ -234,10 +278,6 @@ class AppController extends GetxController {
   void setTab(int index) {
     if (currentTabIndex.value == index) return;
     currentTabIndex.value = index;
-    // Lazily load installed apps only when the user actually visits the Send tab.
-    if (index == 1 && !_appsLoadedOnce && !loadingApps.value) {
-      unawaited(loadInstalledApps());
-    }
   }
 
   void setThemeMode(ThemeMode mode) {
@@ -273,11 +313,26 @@ class AppController extends GetxController {
     }
   }
 
+  Future<void> setBackgroundService(bool enabled) async {
+    try {
+      final res = await _bridge.setBackgroundService(enabled);
+      backgroundEnabled.value = res.enabled;
+      backgroundServiceRunning.value = res.running;
+      _showNotice(
+        res.enabled
+            ? 'Background service enabled'
+            : 'Background service stopped',
+      );
+    } catch (e) {
+      _showNotice('Could not update background service: $e', isError: true);
+    }
+  }
+
   Future<void> requestPermissions() async {
     try {
       permissions.value = await _bridge.requestPermissions();
       if (permissions.value.allCoreGranted) {
-        await startDiscovery(mode: discoveryMode.value);
+        await startDiscovery();
         _showNotice('Permissions granted');
       }
     } catch (e) {
@@ -288,15 +343,9 @@ class AppController extends GetxController {
   Future<void> openInstallSettings() => _bridge.openInstallPermissionSettings();
   Future<void> openAppSettings() => _bridge.openAppSettings();
 
-  Future<void> setDiscoveryMode(String mode) async {
-    discoveryMode.value = mode;
-    await startDiscovery(mode: mode);
-  }
-
-  Future<void> startDiscovery({String? mode}) async {
-    final targetMode = mode ?? discoveryMode.value;
+  Future<void> startDiscovery({String mode = 'all'}) async {
     try {
-      await _bridge.startDiscovery(mode: targetMode);
+      await _bridge.startDiscovery(mode: mode);
       peers.assignAll(await _bridge.getPeers());
       deviceInfo.value = await _bridge.getDeviceInfo();
     } catch (e) {
@@ -497,19 +546,58 @@ class AppController extends GetxController {
       );
       stagedItems.clear();
       selectedAppPackages.clear();
-      currentTabIndex.value = 2; // Jump to Transfers view
       _showNotice('Sending ${itemsToSend.length} item(s) to ${peer.name}');
     } catch (e) {
       _showNotice('Failed to start transfer: $e', isError: true);
     }
   }
 
+  Future<void> sendFilesDirectlyToPeer(
+    PeerDevice peer,
+    List<ShareItem> items,
+  ) async {
+    if (items.isEmpty) return;
+    if (!peer.canSendDirectly) {
+      _showNotice('Connect to ${peer.name} first so its IP is known', isError: true);
+      return;
+    }
+    try {
+      await _bridge.sendItems(
+        targetIp: peer.ip,
+        targetPort: peer.port,
+        targetName: peer.name,
+        items: items,
+      );
+      _showNotice('Sending ${items.length} item(s) to ${peer.name}');
+    } catch (e) {
+      _showNotice('Failed to start transfer: $e', isError: true);
+    }
+  }
+
+  Future<void> pickAndSendFiles(
+    PeerDevice peer, {
+    String mimeType = '*/*',
+    List<String>? extraMimeTypes,
+  }) async {
+    try {
+      final picked = await _bridge.pickFiles(
+        mimeType: mimeType,
+        multiple: true,
+        extraMimeTypes: extraMimeTypes,
+      );
+      if (picked.isNotEmpty) {
+        await sendFilesDirectlyToPeer(peer, picked);
+      }
+    } catch (e) {
+      _showNotice('File picker failed: $e', isError: true);
+    }
+  }
+
+  bool get appsLoadedOnce => _appsLoadedOnce;
+
   Future<void> respondToIncoming(String batchId, bool accepted) async {
     incomingQueue.removeWhere((r) => r.batchId == batchId);
     await _bridge.respondToIncoming(batchId, accepted);
-    if (accepted) {
-      currentTabIndex.value = 2;
-    }
   }
 
   Future<void> cancelTransfer(String batchId) async {
@@ -538,6 +626,302 @@ class AppController extends GetxController {
     _showNotice('Transfer history cleared');
   }
 
+  List<ChatMessage> messagesForPeer(String peerIp) =>
+      chatMessagesByPeer[peerIp] ?? const [];
+
+  int unreadChatCountFor(String peerIp) => chatUnreadByPeer[peerIp] ?? 0;
+
+  int get totalUnreadChats =>
+      chatUnreadByPeer.values.fold<int>(0, (sum, count) => sum + count);
+
+  List<PeerDevice> get chatThreadPeers {
+    final merged = <String, PeerDevice>{};
+    for (final p in peers) {
+      if (p.canSendDirectly) {
+        merged[p.ip] = p;
+      }
+    }
+    for (final entry in chatPeersByIp.entries) {
+      merged.putIfAbsent(entry.key, () => entry.value);
+    }
+    for (final ip in chatMessagesByPeer.keys) {
+      final msgs = chatMessagesByPeer[ip];
+      if (msgs != null && msgs.isNotEmpty) {
+        merged.putIfAbsent(
+          ip,
+          () => PeerDevice(
+            id: 'chat_$ip',
+            name: msgs.last.peerName,
+            ip: ip,
+            port: msgs.last.peerPort,
+            transport: 'lan',
+            status: 'connected',
+          ),
+        );
+      }
+    }
+    final list = merged.values.toList();
+    list.sort((a, b) {
+      final aMsgs = chatMessagesByPeer[a.ip];
+      final bMsgs = chatMessagesByPeer[b.ip];
+      final aTs = (aMsgs != null && aMsgs.isNotEmpty) ? aMsgs.last.timestampMs : 0;
+      final bTs = (bMsgs != null && bMsgs.isNotEmpty) ? bMsgs.last.timestampMs : 0;
+      if (aTs != bTs) return bTs.compareTo(aTs);
+      final aUnread = unreadChatCountFor(a.ip);
+      final bUnread = unreadChatCountFor(b.ip);
+      if (aUnread != bUnread) return bUnread.compareTo(aUnread);
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return list;
+  }
+
+  bool isPeerTyping(String peerIp) => typingByPeer[peerIp] ?? false;
+
+  PeerDevice resolveChatPeer(String ip, String fallbackName, int fallbackPort) {
+    final live = peers.firstWhereOrNull((p) => p.ip == ip);
+    if (live != null) return live;
+    final cached = chatPeersByIp[ip];
+    if (cached != null) return cached;
+    return PeerDevice(
+      id: 'chat_$ip',
+      name: fallbackName.isEmpty ? ip : fallbackName,
+      ip: ip,
+      port: fallbackPort,
+      transport: 'lan',
+      status: 'connected',
+    );
+  }
+
+  void _rememberChatPeer(String ip, String name, int port) {
+    chatPeersByIp[ip] = PeerDevice(
+      id: 'chat_$ip',
+      name: name.isEmpty ? ip : name,
+      ip: ip,
+      port: port > 0 ? port : 45454,
+      transport: 'lan',
+      status: 'connected',
+    );
+  }
+
+  void _ingestIncomingChatMessage(Map<dynamic, dynamic> raw) {
+    final msg = ChatMessage.fromMap(raw);
+    if (msg.peerIp.isEmpty || msg.text.trim().isEmpty) return;
+    _rememberChatPeer(msg.peerIp, msg.peerName, msg.peerPort);
+    _setPeerTyping(msg.peerIp, false);
+
+    final existing = List<ChatMessage>.from(
+      chatMessagesByPeer[msg.peerIp] ?? const [],
+    );
+    if (existing.any((m) => m.id == msg.id)) return;
+    existing.add(msg);
+    chatMessagesByPeer[msg.peerIp] = existing;
+    chatMessagesByPeer.refresh();
+
+    if (activeChatPeerIp.value == msg.peerIp) {
+      unawaited(
+        _sendReadReceiptsFor(
+          resolveChatPeer(msg.peerIp, msg.peerName, msg.peerPort),
+          [msg.id],
+        ),
+      );
+    } else {
+      chatUnreadByPeer[msg.peerIp] = (chatUnreadByPeer[msg.peerIp] ?? 0) + 1;
+      chatUnreadByPeer.refresh();
+    }
+  }
+
+  void _setPeerTyping(String peerIp, bool isTyping) {
+    _typingResetTimers.remove(peerIp)?.cancel();
+    if (isTyping) {
+      typingByPeer[peerIp] = true;
+      typingByPeer.refresh();
+      _typingResetTimers[peerIp] = Timer(const Duration(seconds: 5), () {
+        typingByPeer[peerIp] = false;
+        typingByPeer.refresh();
+        _typingResetTimers.remove(peerIp);
+      });
+    } else if (typingByPeer[peerIp] == true) {
+      typingByPeer[peerIp] = false;
+      typingByPeer.refresh();
+    }
+  }
+
+  void _markMessagesRead(String peerIp, Set<String> messageIds) {
+    final existing = chatMessagesByPeer[peerIp];
+    if (existing == null || existing.isEmpty) return;
+    var changed = false;
+    final updated = existing.map((m) {
+      if (m.isSent && m.status != 'read' && messageIds.contains(m.id)) {
+        changed = true;
+        return m.copyWith(status: 'read', error: null);
+      }
+      return m;
+    }).toList();
+    if (changed) {
+      chatMessagesByPeer[peerIp] = updated;
+      chatMessagesByPeer.refresh();
+    }
+  }
+
+  Future<void> _sendReadReceiptsFor(
+    PeerDevice peer,
+    List<String> messageIds,
+  ) async {
+    final fresh = messageIds.where((id) => _sentReadIds.add(id)).toList();
+    if (fresh.isEmpty || !peer.canSendDirectly) return;
+    final ok = await _bridge.sendChatRead(
+      targetIp: peer.ip,
+      targetPort: peer.port,
+      messageIds: fresh,
+    );
+    if (!ok) {
+      _sentReadIds.removeAll(fresh);
+    }
+  }
+
+  void _openChatFromPayload(Map<dynamic, dynamic> data) {
+    final ip = (data['peerIp'] as String?)?.trim() ?? '';
+    if (ip.isEmpty) return;
+    final name = (data['peerName'] as String?) ?? ip;
+    final port = ((data['peerPort'] as num?)?.toInt()) ?? 45454;
+    final peer = resolveChatPeer(ip, name, port);
+    if (activeChatPeerIp.value == peer.ip) return;
+    if (Get.key.currentState == null) return;
+    Get.to<void>(() => ChatScreen(peer: peer));
+  }
+
+  void openChat(PeerDevice peer) {
+    _rememberChatPeer(peer.ip, peer.name, peer.port);
+    activeChatPeerIp.value = peer.ip;
+    unawaited(_bridge.setActiveChatPeer(peer.ip));
+    if (chatUnreadByPeer.containsKey(peer.ip)) {
+      chatUnreadByPeer.remove(peer.ip);
+      chatUnreadByPeer.refresh();
+    }
+    final unreadIncomingIds = (chatMessagesByPeer[peer.ip] ?? const [])
+        .where((m) => !m.isSent && !_sentReadIds.contains(m.id))
+        .map((m) => m.id)
+        .toList();
+    if (unreadIncomingIds.isNotEmpty) {
+      unawaited(_sendReadReceiptsFor(peer, unreadIncomingIds));
+    }
+  }
+
+  void closeChat(String peerIp) {
+    if (activeChatPeerIp.value == peerIp) {
+      activeChatPeerIp.value = null;
+      unawaited(_bridge.setActiveChatPeer(null));
+    }
+  }
+
+  Future<void> setChatTyping(PeerDevice peer, bool isTyping) async {
+    if (!peer.canSendDirectly) return;
+    await _bridge.sendChatTyping(
+      targetIp: peer.ip,
+      targetPort: peer.port,
+      isTyping: isTyping,
+    );
+  }
+
+  void clearChat(String peerIp) {
+    final removedIds = (chatMessagesByPeer[peerIp] ?? const [])
+        .map((m) => m.id);
+    _sentReadIds.removeAll(removedIds);
+    chatMessagesByPeer.remove(peerIp);
+    chatUnreadByPeer.remove(peerIp);
+    chatMessagesByPeer.refresh();
+    chatUnreadByPeer.refresh();
+  }
+
+  Future<void> sendChatMessage(PeerDevice peer, String rawText) async {
+    final text = rawText.trim();
+    if (text.isEmpty) return;
+    if (!peer.canSendDirectly) {
+      _showNotice(
+        'Connect to ${peer.name} first so its IP is known',
+        isError: true,
+      );
+      return;
+    }
+
+    _rememberChatPeer(peer.ip, peer.name, peer.port);
+    final id = 'msg_${DateTime.now().microsecondsSinceEpoch}_${++_chatCounter}';
+    final outgoing = ChatMessage(
+      id: id,
+      peerIp: peer.ip,
+      peerName: peer.name,
+      peerPort: peer.port,
+      text: text,
+      direction: 'sent',
+      timestampMs: DateTime.now().millisecondsSinceEpoch,
+      status: 'sending',
+    );
+    _appendChatMessage(outgoing);
+    await _deliverChatMessage(peer, outgoing);
+  }
+
+  Future<void> retryChatMessage(PeerDevice peer, ChatMessage msg) async {
+    _updateChatMessage(peer.ip, msg.copyWith(status: 'sending', error: null));
+    await _deliverChatMessage(peer, msg);
+  }
+
+  Future<void> _deliverChatMessage(PeerDevice peer, ChatMessage msg) async {
+    try {
+      final res = await _bridge.sendChatMessage(
+        targetIp: peer.ip,
+        targetPort: peer.port,
+        messageId: msg.id,
+        text: msg.text,
+      );
+      if (res.ok) {
+        final nextStatus = res.status == 'received' ? 'received' : 'sent';
+        final current = (chatMessagesByPeer[peer.ip] ?? const [])
+            .firstWhereOrNull((m) => m.id == msg.id);
+        if (current?.status != 'read') {
+          _updateChatMessage(
+            peer.ip,
+            msg.copyWith(status: nextStatus, error: null),
+          );
+        }
+      } else {
+        _updateChatMessage(
+          peer.ip,
+          msg.copyWith(
+            status: 'failed',
+            error: res.error ?? 'Failed to send message',
+          ),
+        );
+        _showNotice(res.error ?? 'Could not deliver message', isError: true);
+      }
+    } catch (e) {
+      _updateChatMessage(
+        peer.ip,
+        msg.copyWith(status: 'failed', error: '$e'),
+      );
+      _showNotice('Chat error: $e', isError: true);
+    }
+  }
+
+  void _appendChatMessage(ChatMessage msg) {
+    final list = List<ChatMessage>.from(
+      chatMessagesByPeer[msg.peerIp] ?? const [],
+    );
+    list.add(msg);
+    chatMessagesByPeer[msg.peerIp] = list;
+    chatMessagesByPeer.refresh();
+  }
+
+  void _updateChatMessage(String peerIp, ChatMessage updated) {
+    final list = List<ChatMessage>.from(
+      chatMessagesByPeer[peerIp] ?? const [],
+    );
+    final idx = list.indexWhere((m) => m.id == updated.id);
+    if (idx < 0) return;
+    list[idx] = updated;
+    chatMessagesByPeer[peerIp] = list;
+    chatMessagesByPeer.refresh();
+  }
+
   void _showNotice(String message, {bool isError = false}) {
     if (Get.overlayContext == null) return;
     Get.snackbar(
@@ -552,6 +936,10 @@ class AppController extends GetxController {
 
   @override
   void onClose() {
+    for (final timer in _typingResetTimers.values) {
+      timer.cancel();
+    }
+    _typingResetTimers.clear();
     _eventSub?.cancel();
     super.onClose();
   }

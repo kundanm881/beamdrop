@@ -457,21 +457,187 @@ class TransferEngine(
         return batchId
     }
 
+    fun sendChatMessage(
+        targetIp: String,
+        targetPort: Int,
+        messageId: String,
+        text: String,
+        onResult: (Boolean, String?, String?) -> Unit
+    ) {
+        val cleanIp = BeamProtocol.normalizeIp(targetIp)
+        val cleanText = text.trim()
+        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || targetPort !in 1..65535) {
+            onResult(false, null, "Invalid recipient address ($targetIp:$targetPort).")
+            return
+        }
+        if (cleanText.isEmpty()) {
+            onResult(false, null, "Message cannot be empty.")
+            return
+        }
+        val payload = JSONObject().apply {
+            put("version", BeamProtocol.PROTOCOL_VERSION)
+            put("type", "chat")
+            put("messageId", messageId)
+            put("senderId", deviceId)
+            put("senderName", deviceName)
+            put("senderPort", listeningPort)
+            put("text", cleanText.take(4000))
+            put("timestampMs", System.currentTimeMillis())
+        }
+        sendChatFrame(
+            targetIp = cleanIp,
+            targetPort = targetPort,
+            payload = payload,
+            connectTimeoutMs = 5_000,
+            readTimeoutMs = 8_000
+        ) { ok, ack, err ->
+            if (ok) {
+                val status = ack?.optString("status", "received") ?: "received"
+                onResult(true, status.ifBlank { "received" }, null)
+            } else {
+                onResult(false, null, err ?: "Could not deliver message")
+            }
+        }
+    }
+
+    fun sendChatRead(
+        targetIp: String,
+        targetPort: Int,
+        messageIds: List<String>,
+        onResult: (Boolean) -> Unit
+    ) {
+        val cleanIp = BeamProtocol.normalizeIp(targetIp)
+        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || targetPort !in 1..65535 || messageIds.isEmpty()) {
+            onResult(false)
+            return
+        }
+        val arr = JSONArray()
+        messageIds.forEach { arr.put(it) }
+        val payload = JSONObject().apply {
+            put("version", BeamProtocol.PROTOCOL_VERSION)
+            put("type", "chat_read")
+            put("senderId", deviceId)
+            put("senderName", deviceName)
+            put("senderPort", listeningPort)
+            put("messageIds", arr)
+            put("readAtMs", System.currentTimeMillis())
+        }
+        sendChatFrame(
+            targetIp = cleanIp,
+            targetPort = targetPort,
+            payload = payload,
+            connectTimeoutMs = 3_000,
+            readTimeoutMs = 4_000
+        ) { ok, _, _ -> onResult(ok) }
+    }
+
+    fun sendChatTyping(
+        targetIp: String,
+        targetPort: Int,
+        isTyping: Boolean,
+        onResult: (Boolean) -> Unit
+    ) {
+        val cleanIp = BeamProtocol.normalizeIp(targetIp)
+        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || targetPort !in 1..65535) {
+            onResult(false)
+            return
+        }
+        val payload = JSONObject().apply {
+            put("version", BeamProtocol.PROTOCOL_VERSION)
+            put("type", "chat_typing")
+            put("senderId", deviceId)
+            put("senderName", deviceName)
+            put("senderPort", listeningPort)
+            put("isTyping", isTyping)
+        }
+        sendChatFrame(
+            targetIp = cleanIp,
+            targetPort = targetPort,
+            payload = payload,
+            connectTimeoutMs = 2_500,
+            readTimeoutMs = 3_000
+        ) { ok, _, _ -> onResult(ok) }
+    }
+
+    private fun sendChatFrame(
+        targetIp: String,
+        targetPort: Int,
+        payload: JSONObject,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        onResult: (Boolean, JSONObject?, String?) -> Unit
+    ) {
+        executor.execute {
+            var socket: Socket? = null
+            try {
+                val s = Socket()
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(targetIp, targetPort), connectTimeoutMs)
+                s.soTimeout = readTimeoutMs
+                socket = s
+
+                val out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 4 * 1024))
+                val input = DataInputStream(BufferedInputStream(s.getInputStream(), 4 * 1024))
+
+                writeJsonFrame(out, payload)
+
+                val ack = readJsonFrame(input)
+                val ok = ack.optBoolean("ok", false)
+                if (ok) {
+                    onResult(true, ack, null)
+                } else {
+                    onResult(false, ack, ack.optString("error", "Message was not accepted"))
+                }
+            } catch (_: java.net.ConnectException) {
+                onResult(false, null, "Device is unreachable on $targetIp:$targetPort.")
+            } catch (_: java.net.SocketTimeoutException) {
+                onResult(false, null, "Connection timed out. Check Wi-Fi or Wi-Fi Direct.")
+            } catch (e: Exception) {
+                onResult(false, null, e.message ?: "Could not deliver message")
+            } finally {
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                    // Ignored
+                }
+            }
+        }
+    }
+
     private fun handleIncomingConnection(client: Socket) {
         var batchId = UUID.randomUUID().toString()
         var senderName = "Unknown Device"
-        val senderIp = client.inetAddress?.hostAddress ?: "0.0.0.0"
+        val senderIp = BeamProtocol.normalizeIp(client.inetAddress?.hostAddress).ifEmpty { "0.0.0.0" }
         val cancelFlag = AtomicBoolean(false)
+        var isChatFrame = false
 
         try {
             client.tcpNoDelay = true
             client.soTimeout = BeamProtocol.SOCKET_READ_TIMEOUT_MS
-            onTransferStateActive(true)
 
             val input = DataInputStream(BufferedInputStream(client.getInputStream(), BeamProtocol.CHUNK_SIZE))
             val out = DataOutputStream(BufferedOutputStream(client.getOutputStream(), BeamProtocol.CHUNK_SIZE))
 
             val manifest = readJsonFrame(input)
+            when (manifest.optString("type", "transfer")) {
+                "chat" -> {
+                    isChatFrame = true
+                    handleIncomingChatMessage(manifest, senderIp, out)
+                    return
+                }
+                "chat_read" -> {
+                    isChatFrame = true
+                    handleIncomingChatRead(manifest, senderIp, out)
+                    return
+                }
+                "chat_typing" -> {
+                    isChatFrame = true
+                    handleIncomingChatTyping(manifest, senderIp, out)
+                    return
+                }
+            }
+
+            onTransferStateActive(true)
             batchId = manifest.optString("batchId", batchId)
             senderName = manifest.optString("senderName", senderName)
             val totalBytes = manifest.optLong("totalBytes", 0L)
@@ -641,34 +807,127 @@ class TransferEngine(
                 verified = allVerified
             )
         } catch (e: Exception) {
-            val cancelled = cancelFlag.get() || e is CancelledException
-            emitProgress(
-                batchId = batchId,
-                direction = "receive",
-                peerName = senderName,
-                peerIp = senderIp,
-                status = if (cancelled) "cancelled" else "failed",
-                itemName = "Incoming transfer",
-                itemIndex = 0,
-                itemCount = 1,
-                bytesTransferred = 0L,
-                totalBytes = 0L,
-                speedBps = 0L,
-                error = if (cancelled) null else (e.message ?: "Receive failed")
-            )
+            if (!isChatFrame && e !is EOFException) {
+                val cancelled = cancelFlag.get() || e is CancelledException
+                emitProgress(
+                    batchId = batchId,
+                    direction = "receive",
+                    peerName = senderName,
+                    peerIp = senderIp,
+                    status = if (cancelled) "cancelled" else "failed",
+                    itemName = "Incoming transfer",
+                    itemIndex = 0,
+                    itemCount = 1,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    speedBps = 0L,
+                    error = if (cancelled) null else (e.message ?: "Receive failed")
+                )
+            }
         } finally {
-            cancelFlags.remove(batchId)
-            activeSockets.remove(batchId)
-            pendingApprovals.remove(batchId)
+            if (!isChatFrame) {
+                cancelFlags.remove(batchId)
+                activeSockets.remove(batchId)
+                pendingApprovals.remove(batchId)
+            }
             try {
                 client.close()
             } catch (_: Exception) {
                 // Ignored
             }
-            if (activeSockets.isEmpty()) {
+            if (!isChatFrame && activeSockets.isEmpty()) {
                 onTransferStateActive(false)
             }
         }
+    }
+
+    private fun handleIncomingChatMessage(
+        manifest: JSONObject,
+        senderIp: String,
+        out: DataOutputStream
+    ) {
+        val messageId = manifest.optString("messageId", UUID.randomUUID().toString())
+        val senderName = manifest.optString("senderName", "Device")
+        val senderPort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
+        val text = manifest.optString("text", "").trim().take(4000)
+        val timestampMs = manifest.optLong("timestampMs", System.currentTimeMillis())
+
+        if (text.isEmpty()) {
+            writeJsonFrame(out, JSONObject().apply {
+                put("ok", false)
+                put("messageId", messageId)
+                put("error", "Empty message")
+            })
+            return
+        }
+
+        writeJsonFrame(out, JSONObject().apply {
+            put("ok", true)
+            put("messageId", messageId)
+            put("status", "received")
+        })
+
+        emitEvent(
+            "chatMessage",
+            mapOf(
+                "id" to messageId,
+                "peerIp" to senderIp,
+                "peerName" to senderName,
+                "peerPort" to senderPort,
+                "text" to text,
+                "direction" to "received",
+                "timestampMs" to timestampMs,
+                "status" to "received"
+            )
+        )
+    }
+
+    private fun handleIncomingChatRead(
+        manifest: JSONObject,
+        senderIp: String,
+        out: DataOutputStream
+    ) {
+        val rawIds = manifest.optJSONArray("messageIds") ?: JSONArray()
+        val messageIds = mutableListOf<String>()
+        for (i in 0 until rawIds.length()) {
+            val id = rawIds.optString(i, "").trim()
+            if (id.isNotEmpty()) messageIds.add(id)
+        }
+        writeJsonFrame(out, JSONObject().apply {
+            put("ok", true)
+        })
+        if (messageIds.isNotEmpty()) {
+            emitEvent(
+                "chatRead",
+                mapOf(
+                    "peerIp" to senderIp,
+                    "messageIds" to messageIds,
+                    "readAtMs" to manifest.optLong("readAtMs", System.currentTimeMillis())
+                )
+            )
+        }
+    }
+
+    private fun handleIncomingChatTyping(
+        manifest: JSONObject,
+        senderIp: String,
+        out: DataOutputStream
+    ) {
+        val senderName = manifest.optString("senderName", "Device")
+        val senderPort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
+        val isTyping = manifest.optBoolean("isTyping", false)
+        writeJsonFrame(out, JSONObject().apply {
+            put("ok", true)
+        })
+        emitEvent(
+            "chatTyping",
+            mapOf(
+                "peerIp" to senderIp,
+                "peerName" to senderName,
+                "peerPort" to senderPort,
+                "isTyping" to isTyping
+            )
+        )
     }
 
     private fun createReceiveOutputTarget(rawName: String, mimeType: String): ReceiveOutputTarget {

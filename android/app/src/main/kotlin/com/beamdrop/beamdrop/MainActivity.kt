@@ -1,14 +1,10 @@
 package com.beamdrop.beamdrop
 
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.net.Uri
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -23,68 +19,53 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_CODE_PICK_FILES = 4201
     }
 
-    private lateinit var prefs: SharedPreferences
-    private lateinit var deviceId: String
-    private lateinit var deviceName: String
-
+    private lateinit var runtime: BeamDropRuntime
     private lateinit var permissionManager: PermissionManager
-    private lateinit var appBrowser: AppBrowserManager
-    private lateinit var discoveryManager: DeviceDiscoveryManager
-    private lateinit var transferEngine: TransferEngine
+
+    private val appBrowser get() = runtime.appBrowser
+    private val discoveryManager get() = runtime.discoveryManager
+    private val transferEngine get() = runtime.transferEngine
+    private val chatNotifications get() = runtime.chatNotifications
 
     private var eventSink: EventChannel.EventSink? = null
     private val backgroundExecutor = Executors.newSingleThreadExecutor()
     private val iconExecutor = Executors.newFixedThreadPool(4)
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingSharedItems: List<Map<String, Any?>>? = null
-
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private var pendingOpenChat: Map<String, Any?>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = getSharedPreferences(BeamProtocol.PREFS_NAME, Context.MODE_PRIVATE)
-        deviceId = prefs.getString(BeamProtocol.KEY_DEVICE_ID, null) ?: run {
-            val generated = UUID.randomUUID().toString()
-            prefs.edit().putString(BeamProtocol.KEY_DEVICE_ID, generated).apply()
-            generated
-        }
-        val defaultName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
-            .trim()
-            .ifBlank { "Android Device" }
-        deviceName = prefs.getString(BeamProtocol.KEY_DEVICE_NAME, defaultName) ?: defaultName
-
         permissionManager = PermissionManager(this)
-        appBrowser = AppBrowserManager(applicationContext)
-        discoveryManager = DeviceDiscoveryManager(
-            context = applicationContext,
-            deviceId = deviceId,
-            deviceName = deviceName,
-            onEvent = ::emitEvent
-        )
-        transferEngine = TransferEngine(
-            context = applicationContext,
-            prefs = prefs,
-            appBrowser = appBrowser,
-            deviceId = deviceId,
-            deviceName = deviceName,
-            onEvent = ::emitEvent,
-            onTransferStateActive = ::setTransferLocksActive
-        )
+        runtime = BeamDropRuntime.get(applicationContext)
+        runtime.attachUiListener(::emitToFlutter)
 
-        // Start TCP server and mDNS advertisement off the main thread for instant launch
-        backgroundExecutor.execute {
-            val port = transferEngine.startServer()
-            discoveryManager.setServerPort(port)
-            discoveryManager.startAdvertisingOnly()
+        if (runtime.isBackgroundEnabled()) {
+            BeamDropService.start(applicationContext)
+        } else {
+            runtime.ensureServerStarted()
         }
 
         captureIncomingShareIntent(intent)
+        captureOpenChatIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        runtime.isUiResumed = true
+        runtime.activeChatPeerIp?.let { chatNotifications.cancelForPeer(it) }
+    }
+
+    override fun onPause() {
+        runtime.isUiResumed = false
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         captureIncomingShareIntent(intent)
+        captureOpenChatIntent(intent)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -97,7 +78,16 @@ class MainActivity : FlutterActivity() {
                     // Flush any files shared into BeamDrop from another app
                     pendingSharedItems?.let { shared ->
                         pendingSharedItems = null
-                        emitEvent("externalShare", mapOf("items" to shared))
+                        emitToFlutter("externalShare", mapOf("items" to shared))
+                    }
+                    // Flush any chat messages received while Flutter was closed/detached
+                    val bufferedChats = runtime.consumePendingChatMessages()
+                    bufferedChats.forEach { msg ->
+                        emitToFlutter("chatMessage", msg)
+                    }
+                    pendingOpenChat?.let { open ->
+                        pendingOpenChat = null
+                        emitToFlutter("openChat", open)
                     }
                 }
 
@@ -121,11 +111,7 @@ class MainActivity : FlutterActivity() {
 
             "setDeviceName" -> {
                 val raw = call.argument<String>("name") ?: ""
-                val updated = raw.trim().ifBlank { deviceName }
-                deviceName = updated
-                prefs.edit().putString(BeamProtocol.KEY_DEVICE_NAME, updated).apply()
-                discoveryManager.updateDeviceName(updated)
-                transferEngine.updateDeviceName(updated)
+                runtime.updateDeviceName(raw)
                 backgroundExecutor.execute {
                     val info = buildDeviceInfoMap()
                     runOnUiThread { result.success(info) }
@@ -136,6 +122,9 @@ class MainActivity : FlutterActivity() {
 
             "requestPermissions" -> {
                 permissionManager.requestAllPermissions { status ->
+                    if (runtime.isBackgroundEnabled() && !BeamDropService.isRunning) {
+                        BeamDropService.start(applicationContext)
+                    }
                     runOnUiThread { result.success(status) }
                 }
             }
@@ -148,6 +137,22 @@ class MainActivity : FlutterActivity() {
             "openAppSettings" -> {
                 permissionManager.openAppSettings()
                 result.success(true)
+            }
+
+            "setBackgroundService" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: true
+                runtime.setBackgroundEnabled(enabled)
+                if (enabled) {
+                    BeamDropService.start(applicationContext)
+                } else {
+                    BeamDropService.stop(applicationContext)
+                }
+                result.success(
+                    mapOf(
+                        "enabled" to enabled,
+                        "running" to enabled
+                    )
+                )
             }
 
             "startDiscovery" -> {
@@ -233,11 +238,65 @@ class MainActivity : FlutterActivity() {
                 val rawItems = call.argument<List<Map<*, *>>>("items") ?: emptyList()
                 val specs = rawItems.map { ShareItemSpec.fromMap(it) }
                 if (ip.isBlank() || specs.isEmpty()) {
-                    result.error("INVALID_ARGS", "Recipient IP and at least one item are required.", null)
+                    result.error(
+                        "INVALID_ARGS",
+                        "Recipient IP and at least one item are required.",
+                        null
+                    )
                     return
                 }
                 val batchId = transferEngine.sendItems(ip, port, targetName, specs)
                 result.success(batchId)
+            }
+
+            "sendChatMessage" -> {
+                val ip = call.argument<String>("targetIp") ?: ""
+                val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                val messageId = call.argument<String>("messageId") ?: UUID.randomUUID().toString()
+                val text = call.argument<String>("text") ?: ""
+                transferEngine.sendChatMessage(ip, port, messageId, text) { ok, status, err ->
+                    runOnUiThread {
+                        result.success(mapOf("ok" to ok, "status" to status, "error" to err))
+                    }
+                }
+            }
+
+            "sendChatRead" -> {
+                val ip = call.argument<String>("targetIp") ?: ""
+                val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                val ids = call.argument<List<String>>("messageIds") ?: emptyList()
+                transferEngine.sendChatRead(ip, port, ids) { ok ->
+                    runOnUiThread { result.success(ok) }
+                }
+            }
+
+            "sendChatTyping" -> {
+                val ip = call.argument<String>("targetIp") ?: ""
+                val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                val isTyping = call.argument<Boolean>("isTyping") ?: false
+                transferEngine.sendChatTyping(ip, port, isTyping) { ok ->
+                    runOnUiThread { result.success(ok) }
+                }
+            }
+
+            "setActiveChatPeer" -> {
+                val rawIp = call.argument<String>("peerIp")
+                val normalized = BeamProtocol.normalizeIp(rawIp).ifEmpty { null }
+                runtime.activeChatPeerIp = normalized
+                if (normalized != null) {
+                    chatNotifications.cancelForPeer(normalized)
+                }
+                result.success(true)
+            }
+
+            "consumePendingOpenChat" -> {
+                val payload = pendingOpenChat
+                pendingOpenChat = null
+                result.success(payload)
+            }
+
+            "consumePendingChatMessages" -> {
+                result.success(runtime.consumePendingChatMessages())
             }
 
             "respondToIncoming" -> {
@@ -285,13 +344,15 @@ class MainActivity : FlutterActivity() {
 
     private fun buildDeviceInfoMap(): Map<String, Any?> {
         return mapOf(
-            "id" to deviceId,
-            "name" to deviceName,
+            "id" to runtime.deviceId,
+            "name" to runtime.deviceName,
             "port" to transferEngine.listeningPort,
             "primaryIp" to BeamProtocol.primaryIp(),
             "addresses" to BeamProtocol.getLocalIpv4Addresses(),
             "connectionUri" to discoveryManager.buildConnectionUri(),
             "autoAccept" to transferEngine.isAutoAccept(),
+            "backgroundEnabled" to runtime.isBackgroundEnabled(),
+            "backgroundServiceRunning" to BeamDropService.isRunning,
             "model" to Build.MODEL,
             "manufacturer" to Build.MANUFACTURER,
             "androidVersion" to Build.VERSION.RELEASE,
@@ -389,7 +450,7 @@ class MainActivity : FlutterActivity() {
         if (uris.isNotEmpty()) {
             val mapped = uris.map { uriToShareItemMap(it) }
             if (eventSink != null) {
-                emitEvent("externalShare", mapOf("items" to mapped))
+                emitToFlutter("externalShare", mapOf("items" to mapped))
             } else {
                 pendingSharedItems = mapped
             }
@@ -412,39 +473,31 @@ class MainActivity : FlutterActivity() {
         )
     }
 
-    @Suppress("DEPRECATION")
-    private fun setTransferLocksActive(active: Boolean) {
-        try {
-            if (active) {
-                if (wakeLock == null) {
-                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BeamDrop::TransferWakeLock")
-                }
-                if (wakeLock?.isHeld == false) {
-                    wakeLock?.acquire(15 * 60 * 1000L)
-                }
-                if (wifiLock == null) {
-                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                    }
-                    wifiLock = wm.createWifiLock(lockMode, "BeamDrop::TransferWifiLock")
-                }
-                if (wifiLock?.isHeld == false) {
-                    wifiLock?.acquire()
-                }
-            } else {
-                if (wakeLock?.isHeld == true) wakeLock?.release()
-                if (wifiLock?.isHeld == true) wifiLock?.release()
-            }
-        } catch (_: Exception) {
-            // Safe guard for lock operations
+    private fun captureOpenChatIntent(intent: Intent?) {
+        if (intent == null) return
+        val ip = BeamProtocol.normalizeIp(
+            intent.getStringExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_IP)
+        )
+        if (ip.isEmpty()) return
+        val name = intent.getStringExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_NAME) ?: ip
+        val port = intent.getIntExtra(
+            ChatNotificationHelper.EXTRA_OPEN_CHAT_PORT,
+            BeamProtocol.DEFAULT_PORT
+        )
+        intent.removeExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_IP)
+        val payload = mapOf(
+            "peerIp" to ip,
+            "peerName" to name,
+            "peerPort" to port
+        )
+        if (eventSink != null) {
+            emitToFlutter("openChat", payload)
+        } else {
+            pendingOpenChat = payload
         }
     }
 
-    private fun emitEvent(type: String, payload: Map<String, Any?>) {
+    private fun emitToFlutter(type: String, payload: Map<String, Any?>) {
         runOnUiThread {
             eventSink?.success(
                 mapOf(
@@ -456,9 +509,13 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        setTransferLocksActive(false)
-        discoveryManager.destroy()
-        transferEngine.destroy()
+        runtime.isUiResumed = false
+        runtime.activeChatPeerIp = null
+        runtime.attachUiListener(null)
+        if (!runtime.isBackgroundEnabled()) {
+            BeamDropService.stop(applicationContext)
+            BeamDropRuntime.shutdownIfIdle()
+        }
         backgroundExecutor.shutdownNow()
         iconExecutor.shutdownNow()
         super.onDestroy()

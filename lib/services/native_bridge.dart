@@ -183,6 +183,92 @@ class NativeBridge {
     return batchId ?? '';
   }
 
+  Future<({bool ok, String status, String? error})> sendChatMessage({
+    required String targetIp,
+    required int targetPort,
+    required String messageId,
+    required String text,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'sendChatMessage',
+      {
+        'targetIp': targetIp,
+        'targetPort': targetPort,
+        'messageId': messageId,
+        'text': text,
+      },
+    );
+    return (
+      ok: (map?['ok'] as bool?) ?? false,
+      status: (map?['status'] as String?) ?? 'sent',
+      error: map?['error'] as String?,
+    );
+  }
+
+  Future<bool> sendChatRead({
+    required String targetIp,
+    required int targetPort,
+    required List<String> messageIds,
+  }) async {
+    try {
+      return (await _method.invokeMethod<bool>('sendChatRead', {
+            'targetIp': targetIp,
+            'targetPort': targetPort,
+            'messageIds': messageIds,
+          })) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> sendChatTyping({
+    required String targetIp,
+    required int targetPort,
+    required bool isTyping,
+  }) async {
+    try {
+      return (await _method.invokeMethod<bool>('sendChatTyping', {
+            'targetIp': targetIp,
+            'targetPort': targetPort,
+            'isTyping': isTyping,
+          })) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setActiveChatPeer(String? peerIp) async {
+    try {
+      await _method.invokeMethod('setActiveChatPeer', {'peerIp': peerIp});
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
+  }
+
+  Future<Map<dynamic, dynamic>?> consumePendingOpenChat() async {
+    try {
+      return await _method.invokeMapMethod<dynamic, dynamic>(
+        'consumePendingOpenChat',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<Map<dynamic, dynamic>>> consumePendingChatMessages() async {
+    try {
+      final raw = await _method.invokeListMethod<dynamic>(
+            'consumePendingChatMessages',
+          ) ??
+          const [];
+      return raw.whereType<Map<dynamic, dynamic>>().toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<void> respondToIncoming(String batchId, bool accepted) async {
     await _method.invokeMethod('respondToIncoming', {
       'batchId': batchId,
@@ -197,6 +283,21 @@ class NativeBridge {
   Future<bool> setAutoAccept(bool enabled) async {
     return (await _method.invokeMethod<bool>('setAutoAccept', {'enabled': enabled})) ??
         enabled;
+  }
+
+  Future<({bool enabled, bool running})> setBackgroundService(bool enabled) async {
+    try {
+      final map = await _method.invokeMapMethod<dynamic, dynamic>(
+        'setBackgroundService',
+        {'enabled': enabled},
+      );
+      return (
+        enabled: (map?['enabled'] as bool?) ?? enabled,
+        running: (map?['running'] as bool?) ?? enabled,
+      );
+    } catch (_) {
+      return (enabled: enabled, running: false);
+    }
   }
 
   Future<List<TransferRecord>> getHistory() async {

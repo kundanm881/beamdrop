@@ -69,6 +69,8 @@ class DeviceInfo {
     required this.addresses,
     required this.connectionUri,
     required this.autoAccept,
+    this.backgroundEnabled = true,
+    this.backgroundServiceRunning = false,
     required this.model,
     required this.manufacturer,
     required this.androidVersion,
@@ -83,6 +85,8 @@ class DeviceInfo {
   final List<NetworkAddressInfo> addresses;
   final String connectionUri;
   final bool autoAccept;
+  final bool backgroundEnabled;
+  final bool backgroundServiceRunning;
   final String model;
   final String manufacturer;
   final String androidVersion;
@@ -103,6 +107,9 @@ class DeviceInfo {
           .toList(),
       connectionUri: (map['connectionUri'] as String?) ?? '',
       autoAccept: (map['autoAccept'] as bool?) ?? false,
+      backgroundEnabled: (map['backgroundEnabled'] as bool?) ?? true,
+      backgroundServiceRunning:
+          (map['backgroundServiceRunning'] as bool?) ?? false,
       model: (map['model'] as String?) ?? 'Android',
       manufacturer: (map['manufacturer'] as String?) ?? '',
       androidVersion: (map['androidVersion'] as String?) ?? '',
@@ -482,6 +489,66 @@ class IncomingRequest {
           .whereType<Map<dynamic, dynamic>>()
           .map(IncomingItem.fromMap)
           .toList(),
+    );
+  }
+}
+
+class ChatMessage {
+  const ChatMessage({
+    required this.id,
+    required this.peerIp,
+    required this.peerName,
+    required this.peerPort,
+    required this.text,
+    required this.direction,
+    required this.timestampMs,
+    this.status = 'sent',
+    this.error,
+  });
+
+  final String id;
+  final String peerIp;
+  final String peerName;
+  final int peerPort;
+  final String text;
+  final String direction; // 'sent' or 'received'
+  final int timestampMs;
+  final String status; // 'sending', 'sent', 'received', 'read', 'failed'
+  final String? error;
+
+  bool get isSent => direction == 'sent';
+  bool get isRead => status == 'read';
+  bool get isReceived => status == 'received' || status == 'read';
+
+  ChatMessage copyWith({
+    String? status,
+    String? error,
+  }) {
+    return ChatMessage(
+      id: id,
+      peerIp: peerIp,
+      peerName: peerName,
+      peerPort: peerPort,
+      text: text,
+      direction: direction,
+      timestampMs: timestampMs,
+      status: status ?? this.status,
+      error: error,
+    );
+  }
+
+  factory ChatMessage.fromMap(Map<dynamic, dynamic> map) {
+    return ChatMessage(
+      id: (map['id'] as String?) ?? '',
+      peerIp: (map['peerIp'] as String?) ?? '',
+      peerName: (map['peerName'] as String?) ?? 'Device',
+      peerPort: ((map['peerPort'] as num?)?.toInt()) ?? 45454,
+      text: (map['text'] as String?) ?? '',
+      direction: (map['direction'] as String?) ?? 'received',
+      timestampMs: ((map['timestampMs'] as num?)?.toInt()) ??
+          DateTime.now().millisecondsSinceEpoch,
+      status: (map['status'] as String?) ?? 'received',
+      error: map['error'] as String?,
     );
   }
 }

@@ -45,6 +45,20 @@ class SettingsScreen extends GetView<AppController> {
                 ),
               ),
               const Divider(height: 1),
+              Obx(
+                () => SwitchListTile(
+                  secondary: const Icon(Icons.sync_rounded),
+                  title: const Text('Run in background'),
+                  subtitle: Text(
+                    controller.backgroundEnabled.value
+                        ? 'Keep listening for files & chat when app is closed'
+                        : 'Stop server & discovery when app closes',
+                  ),
+                  value: controller.backgroundEnabled.value,
+                  onChanged: controller.setBackgroundService,
+                ),
+              ),
+              const Divider(height: 1),
               const ListTile(
                 leading: Icon(Icons.folder_rounded),
                 title: Text('Save Location'),

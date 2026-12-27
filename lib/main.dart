@@ -1,10 +1,9 @@
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'screens/chats_screen.dart';
 import 'screens/nearby_screen.dart';
-import 'screens/send_screen.dart';
 import 'screens/settings_screen.dart';
-import 'screens/transfers_screen.dart';
 import 'state/app_controller.dart';
 import 'widgets/connect_sheet.dart';
 
@@ -86,7 +85,7 @@ class HomeShell extends GetView<AppController> {
 
   @override
   Widget build(BuildContext context) {
-    const titles = ['BeamDrop', 'Send Files & Apps', 'Transfers', 'Settings'];
+    const titles = ['BeamDrop', 'Chats', 'Settings'];
 
     return Scaffold(
       appBar: AppBar(
@@ -123,8 +122,7 @@ class HomeShell extends GetView<AppController> {
           index: controller.currentTabIndex.value,
           children: const [
             NearbyScreen(),
-            SendScreen(),
-            TransfersScreen(),
+            ChatsScreen(),
             SettingsScreen(),
           ],
         ),
@@ -144,19 +142,11 @@ class HomeShell extends GetView<AppController> {
             ),
             NavigationDestination(
               icon: Badge(
-                isLabelVisible: controller.stagedItems.isNotEmpty,
-                label: Text('${controller.stagedItems.length}'),
-                child: const Icon(Icons.send_rounded),
+                isLabelVisible: controller.totalUnreadChats > 0,
+                label: Text('${controller.totalUnreadChats}'),
+                child: const Icon(Icons.forum_rounded),
               ),
-              label: 'Send',
-            ),
-            NavigationDestination(
-              icon: Badge(
-                isLabelVisible: controller.activeTransferCount > 0,
-                label: Text('${controller.activeTransferCount}'),
-                child: const Icon(Icons.swap_vert_rounded),
-              ),
-              label: 'Transfers',
+              label: 'Chats',
             ),
             const NavigationDestination(
               icon: Icon(Icons.tune_rounded),

@@ -7,6 +7,7 @@ import '../state/app_controller.dart';
 import '../utils/formatters.dart';
 import '../widgets/connect_sheet.dart';
 import '../widgets/radar_widget.dart';
+import 'chat_screen.dart';
 
 class NearbyScreen extends GetView<AppController> {
   const NearbyScreen({super.key});
@@ -16,8 +17,7 @@ class NearbyScreen extends GetView<AppController> {
     final scheme = Theme.of(context).colorScheme;
 
     return RefreshIndicator(
-      onRefresh: () =>
-          controller.startDiscovery(mode: controller.discoveryMode.value),
+      onRefresh: controller.startDiscovery,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
@@ -84,7 +84,7 @@ class NearbyScreen extends GetView<AppController> {
                       ),
                       const Spacer(),
                       IconButton.filledTonal(
-                        tooltip: 'My connection info',
+                        tooltip: 'Connection QR & scan',
                         onPressed: () =>
                             showDeviceReceiveSheet(context, controller),
                         icon: const Icon(Icons.qr_code_2_rounded, size: 20),
@@ -94,9 +94,7 @@ class NearbyScreen extends GetView<AppController> {
                         tooltip: scanning ? 'Stop scan' : 'Rescan',
                         onPressed: () => scanning
                             ? controller.stopDiscovery()
-                            : controller.startDiscovery(
-                                mode: controller.discoveryMode.value,
-                              ),
+                            : controller.startDiscovery(),
                         icon: Icon(
                           scanning
                               ? Icons.pause_rounded
@@ -110,7 +108,7 @@ class NearbyScreen extends GetView<AppController> {
                 const SizedBox(height: 6),
                 Obx(() {
                   final info = controller.deviceInfo.value;
-                  final peers = controller.filteredPeers;
+                  final peers = controller.peers.toList();
                   final scanning = (controller.lanDiscovering.value ||
                           controller.p2pDiscovering.value) &&
                       controller.currentTabIndex.value == 0;
@@ -118,27 +116,9 @@ class NearbyScreen extends GetView<AppController> {
                     deviceName: info?.name ?? 'This Device',
                     peers: peers,
                     isScanning: scanning,
-                    onPeerTap: (peer) => _handlePeerTap(peer),
+                    onPeerTap: (peer) => _handlePeerTap(context, peer),
                   );
                 }),
-                const SizedBox(height: 10),
-                Obx(
-                  () => SegmentedButton<String>(
-                    showSelectedIcon: false,
-                    segments: const [
-                      ButtonSegment(value: 'all', label: Text('All')),
-                      ButtonSegment(value: 'lan', label: Text('Wi-Fi / LAN')),
-                      ButtonSegment(
-                        value: 'wifi_direct',
-                        label: Text('Wi-Fi Direct'),
-                      ),
-                    ],
-                    selected: {controller.discoveryMode.value},
-                    onSelectionChanged: (selection) {
-                      controller.setDiscoveryMode(selection.first);
-                    },
-                  ),
-                ),
               ],
             ),
           ),
@@ -149,17 +129,19 @@ class NearbyScreen extends GetView<AppController> {
           Row(
             children: [
               Expanded(
-                child: Obx(
-                  () => FilledButton.icon(
+                child: Obx(() {
+                  final unread = controller.totalUnreadChats;
+                  final staged = controller.stagedItems.length;
+                  return FilledButton.icon(
                     onPressed: () => controller.setTab(1),
-                    icon: const Icon(Icons.upload_file_rounded),
+                    icon: const Icon(Icons.forum_rounded),
                     label: Text(
-                      controller.stagedItems.isEmpty
-                          ? 'Send Files & Apps'
-                          : 'Queue (${controller.stagedItems.length})',
+                      staged > 0
+                          ? 'Chats ($staged staged)'
+                          : (unread > 0 ? 'Chats ($unread)' : 'Open Chats'),
                     ),
-                  ),
-                ),
+                  );
+                }),
               ),
               const SizedBox(width: 8),
               OutlinedButton.icon(
@@ -313,7 +295,7 @@ class NearbyScreen extends GetView<AppController> {
           const SizedBox(height: 18),
 
           Obx(() {
-            final peers = controller.filteredPeers;
+            final peers = controller.peers;
             final scanning = controller.lanDiscovering.value ||
                 controller.p2pDiscovering.value;
             return Column(
@@ -346,9 +328,7 @@ class NearbyScreen extends GetView<AppController> {
                     ),
                     const Spacer(),
                     TextButton.icon(
-                      onPressed: () => controller.startDiscovery(
-                        mode: controller.discoveryMode.value,
-                      ),
+                      onPressed: controller.startDiscovery,
                       icon: const Icon(Icons.radar_rounded, size: 16),
                       label: const Text('Scan'),
                     ),
@@ -417,7 +397,16 @@ class NearbyScreen extends GetView<AppController> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
-        onTap: () => controller.setTab(2),
+        onTap: () {
+          final peer = controller.resolveChatPeer(
+            active.peerIp,
+            active.peerName,
+            45454,
+          );
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => ChatScreen(peer: peer)),
+          );
+        },
         child: Padding(
           padding: const EdgeInsets.all(14),
           child: Column(
@@ -516,38 +505,51 @@ class NearbyScreen extends GetView<AppController> {
             ],
           ],
         ),
-        subtitle: Text(
-          peer.canSendDirectly
-              ? '${transportLabel(peer.transport)} · ${peer.ip}:${peer.port}'
-              : '${transportLabel(peer.transport)} · ${peer.status}',
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
-        ),
+        subtitle: Obx(() {
+          final typing = controller.isPeerTyping(peer.ip);
+          return Text(
+            typing
+                ? 'typing...'
+                : (peer.canSendDirectly
+                    ? '${transportLabel(peer.transport)} · ${peer.ip}:${peer.port}'
+                    : '${transportLabel(peer.transport)} · ${peer.status}'),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: typing ? scheme.primary : scheme.onSurfaceVariant,
+                  fontWeight: typing ? FontWeight.w700 : null,
+                ),
+          );
+        }),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             if (peer.transport == 'manual')
               IconButton(
+                visualDensity: VisualDensity.compact,
                 tooltip: 'Remove',
                 onPressed: () => controller.removeManualPeer(peer.id),
                 icon: const Icon(Icons.close_rounded, size: 18),
               ),
-            FilledButton.tonal(
-              onPressed: () => _handlePeerTap(peer),
-              child: Text(
-                peer.canSendDirectly
-                    ? (controller.stagedItems.isNotEmpty ? 'Send' : 'Select')
-                    : 'Connect',
-              ),
-            ),
+            Obx(() {
+              final unread = controller.unreadChatCountFor(peer.ip);
+              final label = peer.canSendDirectly
+                  ? (controller.stagedItems.isNotEmpty ? 'Send' : 'Chat')
+                  : 'Connect';
+              return Badge(
+                isLabelVisible: unread > 0 && peer.canSendDirectly,
+                label: Text('$unread'),
+                child: FilledButton.tonal(
+                  onPressed: () => _handlePeerTap(context, peer),
+                  child: Text(label),
+                ),
+              );
+            }),
           ],
         ),
       ),
     );
   }
 
-  Future<void> _handlePeerTap(PeerDevice peer) async {
+  Future<void> _handlePeerTap(BuildContext context, PeerDevice peer) async {
     if (!peer.canSendDirectly && peer.transport == 'wifi_direct') {
       await controller.connectWifiDirect(peer);
       return;
@@ -555,7 +557,9 @@ class NearbyScreen extends GetView<AppController> {
     if (controller.stagedItems.isNotEmpty) {
       await controller.sendQueueToPeer(peer);
     } else {
-      controller.setTab(1);
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => ChatScreen(peer: peer)),
+      );
     }
   }
 

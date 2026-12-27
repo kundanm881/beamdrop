@@ -118,3 +118,67 @@ bool isValidIpv4(String input) {
   }
   return true;
 }
+
+class ParsedConnectionInfo {
+  const ParsedConnectionInfo({
+    required this.ip,
+    required this.port,
+    required this.name,
+    this.id,
+  });
+
+  final String ip;
+  final int port;
+  final String name;
+  final String? id;
+}
+
+/// Parses a scanned BeamDrop QR payload into connection details.
+/// Supports `beamdrop://connect?ip=...&port=...&name=...&id=...`,
+/// `ip:port`, and plain IPv4 strings.
+ParsedConnectionInfo? parseConnectionCode(
+  String raw, {
+  int defaultPort = 45454,
+}) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+
+  if (trimmed.startsWith('beamdrop://')) {
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.host != 'connect') return null;
+    final ip = uri.queryParameters['ip']?.trim() ?? '';
+    if (!isValidIpv4(ip) || ip == '0.0.0.0') return null;
+    final parsedPort = int.tryParse(uri.queryParameters['port']?.trim() ?? '');
+    final port = (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535)
+        ? parsedPort
+        : defaultPort;
+    final rawName = uri.queryParameters['name']?.trim() ?? '';
+    final id = uri.queryParameters['id']?.trim();
+    return ParsedConnectionInfo(
+      ip: ip,
+      port: port,
+      name: rawName.isEmpty ? ip : rawName,
+      id: (id != null && id.isNotEmpty) ? id : null,
+    );
+  }
+
+  final colonIndex = trimmed.lastIndexOf(':');
+  if (colonIndex > 0) {
+    final ip = trimmed.substring(0, colonIndex).trim();
+    final portText = trimmed.substring(colonIndex + 1).trim();
+    final port = int.tryParse(portText);
+    if (isValidIpv4(ip) &&
+        ip != '0.0.0.0' &&
+        port != null &&
+        port >= 1 &&
+        port <= 65535) {
+      return ParsedConnectionInfo(ip: ip, port: port, name: ip);
+    }
+  }
+
+  if (isValidIpv4(trimmed) && trimmed != '0.0.0.0') {
+    return ParsedConnectionInfo(ip: trimmed, port: defaultPort, name: trimmed);
+  }
+
+  return null;
+}
