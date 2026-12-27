@@ -16,7 +16,7 @@ class ChatDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "beamdrop_chat.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         private const val TABLE_MESSAGES = "chat_messages"
         private const val TABLE_GROUPS = "chat_groups"
@@ -39,7 +39,9 @@ class ChatDatabase(context: Context) :
                 error TEXT,
                 group_id TEXT,
                 group_name TEXT,
-                group_members_json TEXT
+                group_members_json TEXT,
+                msg_type TEXT DEFAULT 'text',
+                call_meta_json TEXT
             )
             """.trimIndent()
         )
@@ -68,6 +70,14 @@ class ChatDatabase(context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 2) {
+            try {
+                db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN msg_type TEXT DEFAULT 'text'")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("ALTER TABLE $TABLE_MESSAGES ADD COLUMN call_meta_json TEXT")
+            } catch (_: Exception) {}
+        }
     }
 
     @Synchronized
@@ -104,6 +114,18 @@ class ChatDatabase(context: Context) :
             if (groupId != null) put("group_id", groupId) else putNull("group_id")
             if (groupName != null) put("group_name", groupName) else putNull("group_name")
             if (membersJson != null) put("group_members_json", membersJson) else putNull("group_members_json")
+            val msgType = (data["messageType"] as? String)?.trim()?.ifEmpty { "text" } ?: "text"
+            put("msg_type", msgType)
+            val rawCallMeta = data["callMeta"] as? Map<*, *>
+            if (rawCallMeta != null) {
+                val obj = JSONObject()
+                for ((k, v) in rawCallMeta) {
+                    if (k != null && v != null) obj.put(k.toString(), v)
+                }
+                put("call_meta_json", obj.toString())
+            } else {
+                putNull("call_meta_json")
+            }
         }
         writableDatabase.insertWithOnConflict(
             TABLE_MESSAGES,
@@ -209,11 +231,27 @@ class ChatDatabase(context: Context) :
     fun loadSnapshot(): Map<String, Any?> {
         val messages = mutableListOf<Map<String, Any?>>()
         readableDatabase.rawQuery(
-            "SELECT id, thread_key, peer_ip, peer_name, peer_port, text, direction, timestamp_ms, status, error, group_id, group_name, group_members_json FROM $TABLE_MESSAGES ORDER BY timestamp_ms ASC",
+            "SELECT id, thread_key, peer_ip, peer_name, peer_port, text, direction, timestamp_ms, status, error, group_id, group_name, group_members_json, msg_type, call_meta_json FROM $TABLE_MESSAGES ORDER BY timestamp_ms ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
                 val membersJson = c.getString(12)
+                val msgType = if (c.isNull(13)) "text" else (c.getString(13) ?: "text")
+                val callMetaJson = if (c.isNull(14)) null else c.getString(14)
+                val callMetaMap: Map<String, Any?>? = if (!callMetaJson.isNullOrBlank()) {
+                    try {
+                        val obj = JSONObject(callMetaJson)
+                        buildMap {
+                            val keys = obj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                put(k, obj.opt(k))
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else null
                 messages.add(
                     mapOf(
                         "id" to c.getString(0),
@@ -228,7 +266,9 @@ class ChatDatabase(context: Context) :
                         "error" to if (c.isNull(9)) null else c.getString(9),
                         "groupId" to if (c.isNull(10)) null else c.getString(10),
                         "groupName" to if (c.isNull(11)) null else c.getString(11),
-                        "groupMembers" to parseMembersJson(membersJson)
+                        "groupMembers" to parseMembersJson(membersJson),
+                        "messageType" to msgType,
+                        "callMeta" to callMetaMap
                     )
                 )
             }

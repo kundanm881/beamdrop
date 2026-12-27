@@ -34,6 +34,7 @@ object BeamProtocol {
     const val KEY_INCLUDE_SYSTEM_APPS = "include_system_apps"
     const val KEY_INTERNET_CODE = "internet_code"
     const val KEY_PAIRED_PEERS = "paired_peers"
+    const val KEY_CHAT_LISTS = "custom_chat_lists"
     const val KEY_HISTORY = "transfer_history"
     const val DOWNLOAD_SUBDIR = "BeamDrop"
     const val MAX_HISTORY_ITEMS = 200

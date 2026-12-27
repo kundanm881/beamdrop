@@ -1,3 +1,4 @@
+import 'call_models.dart';
 import 'device_models.dart';
 import 'transfer_models.dart';
 
@@ -100,6 +101,8 @@ class ChatMessage {
     this.groupId,
     this.groupName,
     this.groupMembers = const [],
+    this.messageType = 'text',
+    this.callMeta,
   });
 
   final String id;
@@ -114,11 +117,14 @@ class ChatMessage {
   final String? groupId;
   final String? groupName;
   final List<GroupMember> groupMembers;
+  final String messageType; // 'text' or 'call'
+  final CallEventMeta? callMeta;
 
   bool get isSent => direction == 'sent';
   bool get isRead => status == 'read';
   bool get isReceived => status == 'received' || status == 'read';
   bool get isGroup => groupId != null && groupId!.isNotEmpty;
+  bool get isCallEvent => messageType == 'call' && callMeta != null;
 
   ChatMessage copyWith({
     String? status,
@@ -137,6 +143,8 @@ class ChatMessage {
       groupId: groupId,
       groupName: groupName,
       groupMembers: groupMembers,
+      messageType: messageType,
+      callMeta: callMeta,
     );
   }
 
@@ -154,6 +162,8 @@ class ChatMessage {
         'groupName': groupName,
         if (groupMembers.isNotEmpty)
           'groupMembers': groupMembers.map((m) => m.toMap()).toList(),
+        'messageType': messageType,
+        if (callMeta != null) 'callMeta': callMeta!.toMap(),
       };
 
   factory ChatMessage.fromMap(Map<dynamic, dynamic> map) {
@@ -167,6 +177,10 @@ class ChatMessage {
             .toList();
     final rawGroupId = (map['groupId'] as String?)?.trim();
     final rawGroupName = (map['groupName'] as String?)?.trim();
+    final rawCallMeta = map['callMeta'] as Map<dynamic, dynamic>?;
+    final callMeta =
+        rawCallMeta != null ? CallEventMeta.fromMap(rawCallMeta) : null;
+    final msgType = (map['messageType'] as String?)?.trim();
     return ChatMessage(
       id: (map['id'] as String?) ?? '',
       peerIp: (map['peerIp'] as String?) ?? '',
@@ -182,6 +196,8 @@ class ChatMessage {
       groupName:
           (rawGroupName != null && rawGroupName.isNotEmpty) ? rawGroupName : null,
       groupMembers: members,
+      messageType: (msgType != null && msgType.isNotEmpty) ? msgType : 'text',
+      callMeta: callMeta,
     );
   }
 }
@@ -207,4 +223,55 @@ class ChatTimelineItem {
   final TransferRecord? transfer;
   final TransferProgress? activeTransfer;
   final int timestampMs;
+}
+
+class CustomChatList {
+  const CustomChatList({
+    required this.id,
+    required this.name,
+    required this.memberKeys,
+    this.colorValue = 0xFF0E7490,
+  });
+
+  final String id;
+  final String name;
+  final List<String> memberKeys;
+  final int colorValue;
+
+  bool containsKey(String key) => memberKeys.contains(key);
+
+  CustomChatList copyWith({
+    String? name,
+    List<String>? memberKeys,
+    int? colorValue,
+  }) {
+    return CustomChatList(
+      id: id,
+      name: name ?? this.name,
+      memberKeys: memberKeys ?? this.memberKeys,
+      colorValue: colorValue ?? this.colorValue,
+    );
+  }
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'name': name,
+        'memberKeys': memberKeys,
+        'colorValue': colorValue,
+      };
+
+  factory CustomChatList.fromMap(Map<dynamic, dynamic> map) {
+    final rawKeys = (map['memberKeys'] as List<dynamic>?) ?? const [];
+    return CustomChatList(
+      id: (map['id'] as String?) ?? '',
+      name: (map['name'] as String?) ?? 'List',
+      memberKeys: rawKeys
+          .whereType<String>()
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toSet()
+          .toList(),
+      colorValue: ((map['colorValue'] as num?)?.toInt()) ?? 0xFF0E7490,
+    );
+  }
 }

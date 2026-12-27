@@ -3,11 +3,14 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
+import 'package:flutter_webrtc/flutter_webrtc.dart' show RTCVideoRenderer;
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import '../models/models.dart';
+import '../screens/call_screen.dart';
 import '../screens/chat_screen.dart';
+import '../services/call_service.dart';
 import '../services/internet_p2p_service.dart';
 import '../services/native_bridge.dart';
 import '../utils/formatters.dart';
@@ -47,6 +50,9 @@ class AppController extends GetxController with WidgetsBindingObserver {
   bool _lastHadInternet = true;
   String _lastNetworkSig = '';
   late final InternetP2PService _internetService;
+  late final CallService _callService;
+  final Map<String, ({String transport, String ip, int port})> _callRoutes = {};
+  bool _callScreenOpen = false;
   final installedApps = <InstalledApp>[].obs;
   final loadingApps = false.obs;
   final includeSystemApps = false.obs;
@@ -73,6 +79,8 @@ class AppController extends GetxController with WidgetsBindingObserver {
   final activeChatPeerIp = Rxn<String>();
   final chatPeersByIp = <String, PeerDevice>{}.obs;
   final groupsById = <String, GroupChat>{}.obs;
+  final customChatLists = <CustomChatList>[].obs;
+  final selectedChatFilter = 'all'.obs;
   final _hiddenPeerIps = <String>{}.obs;
   final Map<String, Timer> _typingResetTimers = {};
   final Set<String> _sentReadIds = {};
@@ -257,6 +265,39 @@ class AppController extends GetxController with WidgetsBindingObserver {
               );
         activeTransfers[mapped.batchId] = mapped;
       },
+      onCallSignal: (peerIp, peerName, signal) {
+        final canonical = canonicalPeerKeyFor(peerIp);
+        _handleIncomingCallSignal(
+          canonical,
+          peerName,
+          0,
+          signal,
+          transport: 'internet',
+          rawIp: peerIp,
+        );
+      },
+    );
+    _callService = CallService(
+      sendSignal: _sendCallSignal,
+      requestCallPermissions: (isVideo) =>
+          _bridge.requestCallPermissions(video: isVideo),
+      onCallEvent: _recordCallEvent,
+      onShowIncomingNotification: (peerIp, peerName, peerPort, isVideo) {
+        unawaited(
+          _bridge.showCallNotification(
+            peerIp: peerIp,
+            peerName: peerName,
+            peerPort: peerPort,
+            isVideo: isVideo,
+          ),
+        );
+      },
+      onCancelIncomingNotification: () {
+        unawaited(_bridge.cancelCallNotification());
+      },
+      isUiInForeground: () =>
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+      ensureHotspotMode: () => _bridge.enableWebRtcHotspotMode(),
     );
     unawaited(init());
   }
@@ -296,6 +337,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
         _bridge.getNetworkState(),
         _bridge.getPairedPeersJson(),
         _bridge.getStoredChats(),
+        _bridge.getCustomChatListsJson(),
       ]);
 
       final info = results[0] as DeviceInfo;
@@ -316,6 +358,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
       _lastNetworkSig = net.signature;
       _loadPairedPeers(results[7] as String);
       _hydrateStoredChats(results[8] as Map<dynamic, dynamic>?);
+      _loadCustomChatLists(results[9] as String);
 
       final shared = results[5] as List<ShareItem>;
       if (shared.isNotEmpty) {
@@ -535,6 +578,26 @@ class AppController extends GetxController with WidgetsBindingObserver {
           final key = canonicalPeerKeyFor(peerIp);
           _rememberChatPeer(key, peerName, peerPort);
           _setPeerTyping(key, isTyping);
+        }
+        break;
+
+      case 'callSignal':
+        final peerIp = (event.data['peerIp'] as String?)?.trim() ?? '';
+        final peerName = (event.data['peerName'] as String?) ?? peerIp;
+        final peerPort = ((event.data['peerPort'] as num?)?.toInt()) ?? 45454;
+        final rawJson = event.data['signalJson'] as String?;
+        if (peerIp.isNotEmpty && rawJson != null && rawJson.isNotEmpty) {
+          try {
+            final sig = Map<String, dynamic>.from(jsonDecode(rawJson) as Map);
+            _handleIncomingCallSignal(
+              canonicalPeerKeyFor(peerIp),
+              peerName,
+              peerPort,
+              sig,
+              transport: 'local',
+              rawIp: peerIp,
+            );
+          } catch (_) {}
         }
         break;
 
@@ -2397,6 +2460,328 @@ class AppController extends GetxController with WidgetsBindingObserver {
     );
   }
 
+  // ─── Custom Chat Lists ────────────────────────────────────────────────────
+
+  void _loadCustomChatLists(String rawJson) {
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is! List) return;
+      final parsed = <CustomChatList>[];
+      for (final item in decoded) {
+        if (item is Map) {
+          final list = CustomChatList.fromMap(item);
+          if (list.id.isNotEmpty) parsed.add(list);
+        }
+      }
+      customChatLists.assignAll(parsed);
+    } catch (_) {
+      // Ignore corrupted prefs
+    }
+  }
+
+  void _persistCustomChatLists() {
+    final json = jsonEncode(customChatLists.map((l) => l.toMap()).toList());
+    unawaited(_bridge.saveCustomChatListsJson(json));
+  }
+
+  String _chatListKeyFor(String rawKey) {
+    if (rawKey.startsWith('group:')) return rawKey;
+    return canonicalPeerKeyFor(rawKey);
+  }
+
+  bool isChatInList(String listId, String chatKey) {
+    final list = customChatLists.firstWhereOrNull((l) => l.id == listId);
+    if (list == null) return false;
+    final key = _chatListKeyFor(chatKey);
+    return list.memberKeys.contains(key) || list.memberKeys.contains(chatKey);
+  }
+
+  List<CustomChatList> listsForChat(String chatKey) {
+    final key = _chatListKeyFor(chatKey);
+    return customChatLists
+        .where((l) => l.memberKeys.contains(key) || l.memberKeys.contains(chatKey))
+        .toList();
+  }
+
+  CustomChatList createCustomChatList({
+    required String name,
+    List<String> memberKeys = const [],
+    int colorValue = 0xFF0E7490,
+  }) {
+    final trimmed = name.trim();
+    final id = 'list_${DateTime.now().microsecondsSinceEpoch}';
+    final normalizedMembers =
+        memberKeys.map(_chatListKeyFor).where((k) => k.isNotEmpty).toSet().toList();
+    final created = CustomChatList(
+      id: id,
+      name: trimmed.isEmpty ? 'List' : trimmed,
+      memberKeys: normalizedMembers,
+      colorValue: colorValue,
+    );
+    customChatLists.add(created);
+    _persistCustomChatLists();
+    return created;
+  }
+
+  void updateCustomChatList(
+    String id, {
+    String? name,
+    List<String>? memberKeys,
+    int? colorValue,
+  }) {
+    final idx = customChatLists.indexWhere((l) => l.id == id);
+    if (idx < 0) return;
+    final normalizedMembers = memberKeys
+        ?.map(_chatListKeyFor)
+        .where((k) => k.isNotEmpty)
+        .toSet()
+        .toList();
+    customChatLists[idx] = customChatLists[idx].copyWith(
+      name: name?.trim().isNotEmpty == true ? name!.trim() : null,
+      memberKeys: normalizedMembers,
+      colorValue: colorValue,
+    );
+    customChatLists.refresh();
+    _persistCustomChatLists();
+  }
+
+  void deleteCustomChatList(String id) {
+    customChatLists.removeWhere((l) => l.id == id);
+    if (selectedChatFilter.value == 'list:$id') {
+      selectedChatFilter.value = 'all';
+    }
+    _persistCustomChatLists();
+  }
+
+  void toggleChatInList(String listId, String chatKey) {
+    final idx = customChatLists.indexWhere((l) => l.id == listId);
+    if (idx < 0) return;
+    final list = customChatLists[idx];
+    final canonical = _chatListKeyFor(chatKey);
+    final members = List<String>.from(list.memberKeys);
+    if (members.contains(canonical) || members.contains(chatKey)) {
+      members.remove(canonical);
+      members.remove(chatKey);
+    } else {
+      members.add(canonical);
+    }
+    customChatLists[idx] = list.copyWith(memberKeys: members);
+    customChatLists.refresh();
+    _persistCustomChatLists();
+  }
+
+  void setSelectedChatFilter(String filter) {
+    selectedChatFilter.value = filter;
+  }
+
+  // ─── Voice & Video Calling ────────────────────────────────────────────────
+
+  Rxn<ActiveCallSnapshot> get activeCall => _callService.activeCall;
+  RxBool get hasLocalVideoStream => _callService.hasLocalStream;
+  RxBool get hasRemoteVideoStream => _callService.hasRemoteStream;
+  RTCVideoRenderer get callLocalRenderer => _callService.localRenderer;
+  RTCVideoRenderer get callRemoteRenderer => _callService.remoteRenderer;
+
+  void markCallScreenClosed() {
+    _callScreenOpen = false;
+  }
+
+  void _openCallScreenIfNeeded() {
+    if (_callScreenOpen || Get.overlayContext == null) return;
+    _callScreenOpen = true;
+    unawaited(
+      Get.to<void>(() => const CallScreen())?.whenComplete(() {
+        _callScreenOpen = false;
+      }),
+    );
+  }
+
+  Future<void> startVoiceOrVideoCall(
+    PeerDevice peer, {
+    required bool isVideo,
+  }) async {
+    final live = livePeerFor(peer);
+    if (!live.canSendDirectly) return;
+    final transport = live.transport == 'internet' ? 'internet' : 'local';
+    _rememberChatPeer(live.ip, live.name, live.port);
+    // Pre-pin the originating route for this call before sending `invite`.
+    final started = await _callService.startCall(live, isVideo: isVideo);
+    if (started) {
+      final callId = _callService.activeCall.value?.callId;
+      if (callId != null && callId.isNotEmpty) {
+        _callRoutes[callId] = (
+          transport: transport,
+          ip: live.ip,
+          port: live.port > 0 ? live.port : 45454,
+        );
+      }
+      _openCallScreenIfNeeded();
+    }
+  }
+
+  Future<void> acceptCall() => _callService.acceptCall();
+  Future<void> declineCall() => _callService.declineCall();
+  Future<void> endCall() => _callService.endCall();
+  Future<void> toggleCallMute() => _callService.toggleMute();
+  Future<void> toggleCallCamera() => _callService.toggleCamera();
+  Future<void> switchCallCamera() => _callService.switchCamera();
+  Future<void> toggleCallSpeaker() => _callService.toggleSpeaker();
+
+  Future<bool> _sendCallSignal(
+    String peerIp,
+    int peerPort,
+    Map<String, dynamic> signal,
+  ) async {
+    final callId = (signal['callId'] as String?) ?? '';
+    final pinned = callId.isNotEmpty ? _callRoutes[callId] : null;
+    final canonical = canonicalPeerKeyFor(peerIp);
+    final paired = pairedPeers[canonical];
+
+    // If this call was initiated or received over LOCAL TCP, ALWAYS send
+    // signals back over that exact local IP:port first so ICE never splits
+    // across mismatched routes.
+    if (pinned != null && pinned.transport == 'local') {
+      final localOk = await _bridge.sendCallSignal(
+        targetIp: pinned.ip,
+        targetPort: pinned.port > 0 ? pinned.port : 45454,
+        signalJson: jsonEncode(signal),
+      );
+      if (localOk) return true;
+      // Fallback to WebRTC only if the local socket suddenly dropped.
+      if (paired?.hasInternetEndpoint ?? false) {
+        return _internetService.sendCallSignal(
+          InternetP2PService.peerIpForCode(paired!.internetCode!),
+          signal,
+        );
+      }
+      return false;
+    }
+
+    if (pinned != null && pinned.transport == 'internet') {
+      final rtcOk = await _internetService.sendCallSignal(pinned.ip, signal);
+      if (rtcOk) return true;
+      final fallbackIp = paired?.localIp;
+      final fallbackPort = (paired != null && paired.localPort > 0)
+          ? paired.localPort
+          : 45454;
+      if (fallbackIp != null &&
+          fallbackIp.isNotEmpty &&
+          fallbackIp != '0.0.0.0') {
+        return _bridge.sendCallSignal(
+          targetIp: fallbackIp,
+          targetPort: fallbackPort,
+          signalJson: jsonEncode(signal),
+        );
+      }
+      return false;
+    }
+
+    final live = livePeerFor(
+      PeerDevice(
+        id: 'call_$canonical',
+        name: chatPeersByIp[canonical]?.name ?? canonical,
+        ip: canonical,
+        port: peerPort,
+        transport: canonical.startsWith('webrtc:') ? 'internet' : 'lan',
+      ),
+    );
+    if (live.transport == 'internet' ||
+        live.ip.startsWith('webrtc:')) {
+      final ok = await _internetService.sendCallSignal(live.ip, signal);
+      if (ok && callId.isNotEmpty) {
+        _callRoutes[callId] = (transport: 'internet', ip: live.ip, port: 0);
+      }
+      if (ok) return true;
+    }
+    final localIp = paired?.localIp ??
+        (!live.ip.startsWith('webrtc:') ? live.ip : null) ??
+        (!peerIp.startsWith('webrtc:') ? peerIp : null);
+    final localPort = (paired != null && paired.localPort > 0)
+        ? paired.localPort
+        : (live.port > 0 ? live.port : (peerPort > 0 ? peerPort : 45454));
+    if (localIp != null && localIp.isNotEmpty && localIp != '0.0.0.0') {
+      final ok = await _bridge.sendCallSignal(
+        targetIp: localIp,
+        targetPort: localPort,
+        signalJson: jsonEncode(signal),
+      );
+      if (ok && callId.isNotEmpty) {
+        _callRoutes[callId] = (
+          transport: 'local',
+          ip: localIp,
+          port: localPort,
+        );
+      }
+      return ok;
+    }
+    return false;
+  }
+
+  void _handleIncomingCallSignal(
+    String canonicalKey,
+    String peerName,
+    int peerPort,
+    Map<String, dynamic> signal, {
+    required String transport,
+    required String rawIp,
+  }) {
+    final callId = (signal['callId'] as String?) ?? '';
+    final kind = (signal['kind'] as String?) ?? '';
+    if (callId.isNotEmpty && (kind == 'invite' || !_callRoutes.containsKey(callId))) {
+      _callRoutes[callId] = (
+        transport: transport,
+        ip: rawIp,
+        port: peerPort > 0 ? peerPort : 45454,
+      );
+    }
+    final betterName = _pickBetterPeerName(
+      chatPeersByIp[canonicalKey]?.name ?? '',
+      peerName.isEmpty ? canonicalKey : peerName,
+    );
+    _rememberChatPeer(canonicalKey, betterName, peerPort);
+    unawaited(
+      _callService
+          .handleRemoteSignal(
+            peerIp: canonicalKey,
+            peerName: betterName,
+            peerPort: peerPort,
+            transport: transport,
+            signal: signal,
+          )
+          .then((_) {
+        if (kind == 'invite' &&
+            _callService.activeCall.value?.phase == CallPhase.incomingRinging) {
+          _openCallScreenIfNeeded();
+        }
+      }),
+    );
+  }
+
+  void _recordCallEvent(
+    String peerIp,
+    String peerName,
+    int peerPort,
+    CallEventMeta event,
+  ) {
+    _callRoutes.remove(event.callId);
+    final key = canonicalPeerKeyFor(peerIp);
+    _hiddenPeerIps.remove(key);
+    _rememberChatPeer(key, peerName, peerPort);
+    final msg = ChatMessage(
+      id: 'call_${event.callId}_${event.direction}',
+      peerIp: key,
+      peerName: peerName,
+      peerPort: peerPort > 0 ? peerPort : 45454,
+      text: event.summaryLabel,
+      direction: event.direction == 'outgoing' ? 'sent' : 'received',
+      timestampMs: DateTime.now().millisecondsSinceEpoch,
+      status: event.outcome == 'failed' ? 'failed' : 'received',
+      messageType: 'call',
+      callMeta: event,
+    );
+    _appendChatMessage(msg);
+  }
+
   @override
   void onClose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -2406,6 +2791,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
       timer.cancel();
     }
     _typingResetTimers.clear();
+    unawaited(_callService.dispose());
     unawaited(_internetService.disconnectAll());
     _eventSub?.cancel();
     super.onClose();

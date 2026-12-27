@@ -15,9 +15,12 @@ class PermissionManager(private val activity: Activity) {
 
     companion object {
         const val REQUEST_CODE_PERMISSIONS = 4101
+        const val REQUEST_CODE_CALL_PERMISSIONS = 4102
     }
 
     private var pendingResultCallback: ((Map<String, Any>) -> Unit)? = null
+    private var pendingCallResultCallback: ((Boolean) -> Unit)? = null
+    private var pendingCallRequiresVideo: Boolean = false
 
     fun requiredRuntimePermissions(): List<String> {
         val perms = mutableListOf<String>()
@@ -88,11 +91,40 @@ class PermissionManager(private val activity: Activity) {
         )
     }
 
+    fun hasCallPermissions(video: Boolean): Boolean {
+        val audioOk = isGranted(Manifest.permission.RECORD_AUDIO)
+        val cameraOk = !video || isGranted(Manifest.permission.CAMERA)
+        return audioOk && cameraOk
+    }
+
+    fun requestCallPermissions(video: Boolean, callback: (Boolean) -> Unit) {
+        val required = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (video) required.add(Manifest.permission.CAMERA)
+        val missing = required.filter { !isGranted(it) }
+        if (missing.isEmpty()) {
+            callback(true)
+            return
+        }
+        pendingCallRequiresVideo = video
+        pendingCallResultCallback = callback
+        ActivityCompat.requestPermissions(
+            activity,
+            missing.toTypedArray(),
+            REQUEST_CODE_CALL_PERMISSIONS
+        )
+    }
+
     fun onRequestPermissionsResult(requestCode: Int) {
         if (requestCode == REQUEST_CODE_PERMISSIONS) {
             val cb = pendingResultCallback
             pendingResultCallback = null
             cb?.invoke(getStatusMap())
+        } else if (requestCode == REQUEST_CODE_CALL_PERMISSIONS) {
+            val cb = pendingCallResultCallback
+            val needVideo = pendingCallRequiresVideo
+            pendingCallResultCallback = null
+            pendingCallRequiresVideo = false
+            cb?.invoke(hasCallPermissions(needVideo))
         }
     }
 

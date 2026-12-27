@@ -707,6 +707,46 @@ class BeamDropEngineHost(
                 }
             }
 
+            "sendCallSignal" -> {
+                val targetIp = call.argument<String>("targetIp") ?: ""
+                val targetPort = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                val signalJson = call.argument<String>("signalJson") ?: "{}"
+                transferEngine.sendCallSignal(targetIp, targetPort, signalJson) { ok ->
+                    runOnMain { result.success(ok) }
+                }
+            }
+
+            "requestCallPermissions" -> {
+                val video = call.argument<Boolean>("video") ?: false
+                val pm = permissionManager ?: activity?.let { PermissionManager(it) }
+                if (pm != null) {
+                    pm.requestCallPermissions(video) { granted ->
+                        runOnMain { result.success(granted) }
+                    }
+                } else {
+                    result.success(false)
+                }
+            }
+
+            "showCallNotification" -> {
+                val peerIp = BeamProtocol.normalizeIp(call.argument<String>("peerIp"))
+                val peerName = call.argument<String>("peerName") ?: peerIp
+                val peerPort = call.argument<Int>("peerPort") ?: BeamProtocol.DEFAULT_PORT
+                val isVideo = call.argument<Boolean>("isVideo") ?: false
+                chatNotifications.showIncomingCallNotification(peerIp, peerName, peerPort, isVideo)
+                result.success(true)
+            }
+
+            "cancelCallNotification" -> {
+                chatNotifications.cancelCallNotification()
+                result.success(true)
+            }
+
+            "enableWebRtcHotspotMode" -> {
+                val applied = WebRtcHotspotFix.applyIfNeeded()
+                result.success(applied)
+            }
+
             "getPairedPeers" -> {
                 result.success(runtime.getPairedPeersJson())
             }
@@ -714,6 +754,16 @@ class BeamDropEngineHost(
             "savePairedPeers" -> {
                 val json = call.argument<String>("json") ?: "[]"
                 runtime.savePairedPeersJson(json)
+                result.success(true)
+            }
+
+            "getCustomChatLists" -> {
+                result.success(runtime.getCustomChatListsJson())
+            }
+
+            "saveCustomChatLists" -> {
+                val json = call.argument<String>("json") ?: "[]"
+                runtime.saveCustomChatListsJson(json)
                 result.success(true)
             }
 

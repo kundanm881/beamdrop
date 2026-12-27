@@ -108,6 +108,13 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         prefs.edit().putString(BeamProtocol.KEY_PAIRED_PEERS, json).apply()
     }
 
+    fun getCustomChatListsJson(): String =
+        prefs.getString(BeamProtocol.KEY_CHAT_LISTS, "[]") ?: "[]"
+
+    fun saveCustomChatListsJson(json: String) {
+        prefs.edit().putString(BeamProtocol.KEY_CHAT_LISTS, json).apply()
+    }
+
     val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
     val mediaThumbnails: MediaThumbnailHelper = MediaThumbnailHelper(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)

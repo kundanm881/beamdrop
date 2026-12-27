@@ -623,6 +623,22 @@ class NativeBridge {
     }
   }
 
+  Future<String> getCustomChatListsJson() async {
+    try {
+      return (await _method.invokeMethod<String>('getCustomChatLists')) ?? '[]';
+    } catch (_) {
+      return '[]';
+    }
+  }
+
+  Future<void> saveCustomChatListsJson(String json) async {
+    try {
+      await _method.invokeMethod('saveCustomChatLists', {'json': json});
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
+  }
+
   Future<Map<dynamic, dynamic>?> getStoredChats() async {
     try {
       return await _method.invokeMapMethod<dynamic, dynamic>('getStoredChats');
@@ -692,5 +708,65 @@ class NativeBridge {
         'count': count,
       });
     } catch (_) {}
+  }
+
+  Future<bool> sendCallSignal({
+    required String targetIp,
+    required int targetPort,
+    required String signalJson,
+  }) async {
+    try {
+      final res = await _method.invokeMethod<bool>('sendCallSignal', {
+        'targetIp': targetIp,
+        'targetPort': targetPort,
+        'signalJson': signalJson,
+      });
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> requestCallPermissions({required bool video}) async {
+    try {
+      final res = await _method.invokeMethod<bool>(
+        'requestCallPermissions',
+        {'video': video},
+      );
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> showCallNotification({
+    required String peerIp,
+    required String peerName,
+    required int peerPort,
+    required bool isVideo,
+  }) async {
+    try {
+      await _method.invokeMethod('showCallNotification', {
+        'peerIp': peerIp,
+        'peerName': peerName,
+        'peerPort': peerPort,
+        'isVideo': isVideo,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> cancelCallNotification() async {
+    try {
+      await _method.invokeMethod('cancelCallNotification');
+    } catch (_) {}
+  }
+
+  Future<bool> enableWebRtcHotspotMode() async {
+    try {
+      return (await _method.invokeMethod<bool>('enableWebRtcHotspotMode')) ??
+          false;
+    } catch (_) {
+      return false;
+    }
   }
 }

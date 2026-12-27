@@ -155,6 +155,7 @@ class InternetP2PService {
     this.onPeerEndpointInfo,
     this.onLocalPeerDetected,
     this.onSendBatchStarted,
+    this.onCallSignal,
   });
 
   static const _iceConfig = <String, dynamic>{
@@ -196,6 +197,11 @@ class InternetP2PService {
   })? onLocalPeerDetected;
   final void Function(String batchId, PeerDevice peer, ShareItem item)?
       onSendBatchStarted;
+  final void Function(
+    String peerIp,
+    String peerName,
+    Map<String, dynamic> signal,
+  )? onCallSignal;
 
   bool get _hasInternet => isInternetAvailable?.call() ?? true;
 
@@ -1575,6 +1581,26 @@ class InternetP2PService {
     } catch (_) {}
   }
 
+  Future<bool> sendCallSignal(
+    String peerIp,
+    Map<String, dynamic> signal,
+  ) async {
+    final session = _sessionFor(peerIp);
+    if (session == null || !session.isOpen || session.channel == null) {
+      return false;
+    }
+    try {
+      await session.channel!.send(
+        RTCDataChannelMessage(
+          jsonEncode({'type': 'call_signal', 'signal': signal}),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Pauses an active WebRTC send or receive transfer and notifies the remote peer.
   Future<bool> pauseTransfer(String batchId) async {
     if (batchId.isEmpty || _cancelledBatchIds.contains(batchId)) return false;
@@ -2168,6 +2194,16 @@ class InternetP2PService {
           session.name,
           (data['isTyping'] as bool?) ?? false,
         );
+        break;
+      case 'call_signal':
+        final rawSig = data['signal'];
+        if (rawSig is Map) {
+          onCallSignal?.call(
+            peerIp,
+            session.name,
+            Map<String, dynamic>.from(rawSig),
+          );
+        }
         break;
       case 'file_meta':
         final metaBatchId = (data['batchId'] as String?) ??

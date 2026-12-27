@@ -1141,5 +1141,140 @@ void main() {
       expect(find.text('sunset.jpg'), findsOneWidget);
       expect(find.byType(InteractiveViewer), findsOneWidget);
     });
+
+    test('CallEventMeta serializes cleanly inside ChatMessage for SQLite', () {
+      const event = CallEventMeta(
+        callId: 'call_42',
+        isVideo: true,
+        direction: 'outgoing',
+        outcome: 'answered',
+        durationSeconds: 134,
+      );
+      expect(event.formattedDuration, '02:14');
+      expect(event.summaryLabel, 'Video call · 02:14');
+
+      const missed = CallEventMeta(
+        callId: 'call_43',
+        isVideo: false,
+        direction: 'incoming',
+        outcome: 'missed',
+      );
+      expect(missed.isMissedOrFailed, isTrue);
+      expect(missed.summaryLabel, 'Missed voice call');
+
+      final msg = ChatMessage(
+        id: 'call_msg_1',
+        peerIp: '192.168.1.42',
+        peerName: 'Pixel 9',
+        peerPort: 45454,
+        text: event.summaryLabel,
+        direction: 'sent',
+        timestampMs: 1700000099000,
+        status: 'received',
+        messageType: 'call',
+        callMeta: event,
+      );
+      final restored = ChatMessage.fromMap(msg.toMap());
+      expect(restored.isCallEvent, isTrue);
+      expect(restored.callMeta!.callId, 'call_42');
+      expect(restored.callMeta!.isVideo, isTrue);
+      expect(restored.callMeta!.durationSeconds, 134);
+    });
+
+    testWidgets('shows voice/video call buttons and call event bubble in chat',
+        (tester) async {
+      final controller = AppController();
+      await tester.pumpWidget(BeamDropApp(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      controller.peers.add(
+        const PeerDevice(
+          id: 'p1',
+          name: 'Pixel 9',
+          ip: '192.168.1.42',
+          port: 45454,
+          transport: 'lan',
+          status: 'connected',
+        ),
+      );
+      controller.chatMessagesByPeer['192.168.1.42'] = [
+        const ChatMessage(
+          id: 'call_ev_1',
+          peerIp: '192.168.1.42',
+          peerName: 'Pixel 9',
+          peerPort: 45454,
+          text: 'Voice call · 01:05',
+          direction: 'sent',
+          timestampMs: 1700000015000,
+          status: 'received',
+          messageType: 'call',
+          callMeta: CallEventMeta(
+            callId: 'c1',
+            isVideo: false,
+            direction: 'outgoing',
+            outcome: 'answered',
+            durationSeconds: 65,
+          ),
+        ),
+      ];
+      await tester.pump();
+
+      await tester.tap(find.text('Pixel 9'));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Voice call'), findsOneWidget);
+      expect(find.byTooltip('Video call'), findsOneWidget);
+      expect(find.text('Voice call'), findsOneWidget);
+      expect(find.textContaining('01:05'), findsOneWidget);
+    });
+
+    testWidgets('supports custom chat lists on ChatsScreen and ChatScreen',
+        (tester) async {
+      final controller = AppController();
+      await tester.pumpWidget(BeamDropApp(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      controller.peers.addAll(const [
+        PeerDevice(
+          id: 'p1',
+          name: 'Pixel 9',
+          ip: '192.168.1.42',
+          port: 45454,
+          transport: 'lan',
+          status: 'connected',
+        ),
+        PeerDevice(
+          id: 'p2',
+          name: 'Galaxy S24',
+          ip: '192.168.1.99',
+          port: 45454,
+          transport: 'lan',
+          status: 'connected',
+        ),
+      ]);
+      controller.createCustomChatList(
+        name: 'Work',
+        memberKeys: ['192.168.1.42'],
+      );
+      await tester.pump();
+
+      expect(find.text('Work'), findsOneWidget);
+      expect(find.text('Pixel 9'), findsOneWidget);
+      expect(find.text('Galaxy S24'), findsOneWidget);
+
+      await tester.tap(find.text('Work'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Pixel 9'), findsOneWidget);
+      expect(find.text('Galaxy S24'), findsNothing);
+
+      await tester.tap(find.text('Pixel 9'));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Add to list'), findsOneWidget);
+      expect(find.text('Work'), findsOneWidget);
+    });
   });
 }

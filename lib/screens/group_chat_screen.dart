@@ -21,12 +21,14 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   late final AppController _controller;
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  bool _hasComposerText = false;
   int _lastCount = 0;
 
   @override
   void initState() {
     super.initState();
     _controller = Get.find<AppController>();
+    _textController.addListener(_onTextChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _controller.openGroupChat(widget.group);
@@ -36,10 +38,18 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   @override
   void dispose() {
+    _textController.removeListener(_onTextChanged);
     _controller.closeGroupChat(widget.group.id);
     _textController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onTextChanged() {
+    final hasText = _textController.text.trim().isNotEmpty;
+    if (hasText != _hasComposerText && mounted) {
+      setState(() => _hasComposerText = hasText);
+    }
   }
 
   GroupChat get _currentGroup =>
@@ -70,25 +80,71 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     return '$h:$m';
   }
 
+  String _formatDayLabel(int epochMs) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(dt.year, dt.month, dt.day);
+    final diff = today.difference(target).inDays;
+    if (diff == 0) return 'Today';
+    if (diff == 1) return 'Yesterday';
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${dt.day} ${months[dt.month - 1]}${dt.year != now.year ? ' ${dt.year}' : ''}';
+  }
+
+  bool _isSameDay(int aMs, int bMs) {
+    final a = DateTime.fromMillisecondsSinceEpoch(aMs);
+    final b = DateTime.fromMillisecondsSinceEpoch(bMs);
+    return a.year == b.year && a.month == b.month && a.day == b.day;
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
+      backgroundColor: isDark
+          ? const Color(0xFF0C1219)
+          : scheme.surfaceContainerLowest,
       appBar: AppBar(
         titleSpacing: 0,
+        scrolledUnderElevation: 1,
+        backgroundColor: scheme.surface,
+        surfaceTintColor: Colors.transparent,
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(
+            height: 1,
+            color: scheme.outlineVariant.withValues(alpha: 0.35),
+          ),
+        ),
         title: Obx(() {
           final group = _currentGroup;
           final names = group.members.map((m) => m.name).join(', ');
           return Row(
             children: [
-              CircleAvatar(
-                radius: 18,
-                backgroundColor: scheme.secondaryContainer,
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      scheme.secondary,
+                      scheme.secondary.withValues(alpha: 0.72),
+                    ],
+                  ),
+                ),
                 child: Icon(
                   Icons.groups_rounded,
                   size: 20,
-                  color: scheme.secondary,
+                  color: scheme.onSecondary,
                 ),
               ),
               const SizedBox(width: 10),
@@ -188,71 +244,147 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
               return ListView.builder(
                 controller: _scrollController,
-                padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
                 itemCount: messages.length,
                 itemBuilder: (context, index) {
-                  return _buildBubble(context, messages[index]);
+                  final msg = messages[index];
+                  final showDayHeader = index == 0 ||
+                      !_isSameDay(
+                        messages[index - 1].timestampMs,
+                        msg.timestampMs,
+                      );
+                  final bubble = _buildBubble(context, msg);
+                  if (!showDayHeader) return bubble;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          margin: const EdgeInsets.only(top: 6, bottom: 12),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.surfaceContainerHigh
+                                .withValues(alpha: 0.9),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            _formatDayLabel(msg.timestampMs),
+                            style:
+                                Theme.of(context).textTheme.labelSmall?.copyWith(
+                                      color: scheme.onSurfaceVariant,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 11,
+                                    ),
+                          ),
+                        ),
+                      ),
+                      bubble,
+                    ],
+                  );
                 },
               );
             }),
           ),
-          Container(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-            decoration: BoxDecoration(
-              color: scheme.surface,
-              border: Border(
-                top: BorderSide(
-                  color: scheme.outlineVariant.withValues(alpha: 0.45),
-                ),
-              ),
-            ),
-            child: SafeArea(
-              top: false,
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  IconButton.filledTonal(
-                    tooltip: 'Attach files for group',
-                    onPressed: () => _showAttachSheet(context),
-                    icon: const Icon(Icons.attach_file_rounded),
-                  ),
-                  const SizedBox(width: 6),
                   Expanded(
-                    child: TextField(
-                      controller: _textController,
-                      minLines: 1,
-                      maxLines: 4,
-                      textCapitalization: TextCapitalization.sentences,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => unawaited(_send()),
-                      decoration: InputDecoration(
-                        hintText: 'Message ${_currentGroup.name}...',
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? const Color(0xFF1A2330)
+                            : scheme.surface,
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                          color: scheme.outlineVariant.withValues(alpha: 0.38),
                         ),
-                        filled: true,
-                        fillColor: scheme.surfaceContainerLow,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          borderSide: BorderSide(
-                            color: scheme.outlineVariant.withValues(alpha: 0.5),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.22 : 0.05,
+                            ),
+                            blurRadius: 10,
+                            offset: const Offset(0, 2),
                           ),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          borderSide: BorderSide(
-                            color: scheme.outlineVariant.withValues(alpha: 0.45),
+                        ],
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          IconButton(
+                            tooltip: 'Attach files for group',
+                            onPressed: () => _showAttachSheet(context),
+                            icon: Icon(
+                              Icons.attach_file_rounded,
+                              color: scheme.onSurfaceVariant,
+                            ),
                           ),
-                        ),
+                          Expanded(
+                            child: TextField(
+                              controller: _textController,
+                              minLines: 1,
+                              maxLines: 5,
+                              textCapitalization: TextCapitalization.sentences,
+                              textInputAction: TextInputAction.send,
+                              onSubmitted: (_) => unawaited(_send()),
+                              decoration: InputDecoration(
+                                hintText: 'Message ${_currentGroup.name}...',
+                                hintStyle: TextStyle(
+                                  color: scheme.onSurfaceVariant
+                                      .withValues(alpha: 0.75),
+                                ),
+                                border: InputBorder.none,
+                                isDense: true,
+                                contentPadding: const EdgeInsets.fromLTRB(
+                                  2,
+                                  13,
+                                  14,
+                                  13,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
-                  IconButton.filled(
-                    tooltip: 'Send message',
-                    onPressed: () => unawaited(_send()),
-                    icon: const Icon(Icons.send_rounded),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOut,
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _hasComposerText
+                          ? scheme.primary
+                          : scheme.primary.withValues(alpha: 0.72),
+                      boxShadow: [
+                        BoxShadow(
+                          color: scheme.primary.withValues(
+                            alpha: _hasComposerText ? 0.35 : 0.16,
+                          ),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: IconButton(
+                      tooltip: 'Send message',
+                      onPressed: () => unawaited(_send()),
+                      icon: Icon(
+                        Icons.send_rounded,
+                        color: scheme.onPrimary,
+                        size: 21,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -265,12 +397,10 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   Widget _buildBubble(BuildContext context, ChatMessage msg) {
     final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final isSent = msg.isSent;
     final isFailed = msg.status == 'failed';
 
-    final bubbleColor = isSent
-        ? (isFailed ? scheme.errorContainer : scheme.primary)
-        : scheme.surfaceContainerHighest;
     final textColor = isSent
         ? (isFailed ? scheme.onErrorContainer : scheme.onPrimary)
         : scheme.onSurface;
@@ -289,16 +419,46 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         child: GestureDetector(
           onLongPress: () => _showMessageActions(context, msg),
           child: Container(
-            margin: const EdgeInsets.only(bottom: 8),
-            padding: const EdgeInsets.fromLTRB(14, 9, 14, 7),
+            margin: const EdgeInsets.only(bottom: 7),
+            padding: const EdgeInsets.fromLTRB(14, 9, 13, 7),
             decoration: BoxDecoration(
-              color: bubbleColor,
+              color: isSent
+                  ? null
+                  : (isDark ? const Color(0xFF1A2330) : scheme.surface),
+              gradient: isSent
+                  ? (isFailed
+                      ? LinearGradient(
+                          colors: [scheme.errorContainer, scheme.errorContainer],
+                        )
+                      : LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            scheme.primary,
+                            scheme.primary.withValues(alpha: 0.86),
+                          ],
+                        ))
+                  : null,
               borderRadius: BorderRadius.only(
-                topLeft: const Radius.circular(18),
-                topRight: const Radius.circular(18),
-                bottomLeft: Radius.circular(isSent ? 18 : 4),
-                bottomRight: Radius.circular(isSent ? 4 : 18),
+                topLeft: const Radius.circular(20),
+                topRight: const Radius.circular(20),
+                bottomLeft: Radius.circular(isSent ? 20 : 5),
+                bottomRight: Radius.circular(isSent ? 5 : 20),
               ),
+              border: isSent
+                  ? null
+                  : Border.all(
+                      color: scheme.outlineVariant.withValues(
+                        alpha: isDark ? 0.18 : 0.32,
+                      ),
+                    ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.2 : 0.04),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ],
             ),
             child: Column(
               crossAxisAlignment:

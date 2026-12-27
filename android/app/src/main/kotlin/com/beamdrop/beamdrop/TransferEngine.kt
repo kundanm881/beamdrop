@@ -46,6 +46,7 @@ class TransferEngine(
     private val isPeerConnected: (String, String?) -> Boolean = { _, _ -> false }
 ) {
     private val executor = Executors.newCachedThreadPool()
+    private val callSignalExecutor = Executors.newSingleThreadExecutor()
     private val isRunning = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     var listeningPort: Int = BeamProtocol.DEFAULT_PORT
@@ -725,15 +726,53 @@ class TransferEngine(
         }
     }
 
+    fun sendCallSignal(
+        targetIp: String,
+        targetPort: Int,
+        signalJson: String,
+        onResult: (Boolean) -> Unit
+    ) {
+        val cleanIp = BeamProtocol.normalizeIp(targetIp)
+        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || targetPort !in 1..65535) {
+            onResult(false)
+            return
+        }
+        val payload = JSONObject().apply {
+            put("version", BeamProtocol.PROTOCOL_VERSION)
+            put("type", "call_signal")
+            put("senderId", deviceId)
+            put("senderName", deviceName)
+            put("senderPort", listeningPort)
+            put("signal", JSONObject(signalJson))
+        }
+        sendChatFrame(
+            targetIp = cleanIp,
+            targetPort = targetPort,
+            payload = payload,
+            connectTimeoutMs = 3_500,
+            readTimeoutMs = 4_000,
+            worker = callSignalExecutor
+        ) { ok, _, err ->
+            if (!ok) {
+                android.util.Log.w(
+                    "BeamDropCall",
+                    "sendCallSignal failed to $cleanIp:$targetPort: ${err ?: "unknown"}"
+                )
+            }
+            onResult(ok)
+        }
+    }
+
     private fun sendChatFrame(
         targetIp: String,
         targetPort: Int,
         payload: JSONObject,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
+        worker: java.util.concurrent.Executor = executor,
         onResult: (Boolean, JSONObject?, String?) -> Unit
     ) {
-        executor.execute {
+        worker.execute {
             var socket: Socket? = null
             try {
                 val s = Socket()
@@ -804,6 +843,11 @@ class TransferEngine(
                 "peer_info" -> {
                     isChatFrame = true
                     handleIncomingPeerInfo(manifest, senderIp, out)
+                    return
+                }
+                "call_signal" -> {
+                    isChatFrame = true
+                    handleIncomingCallSignal(manifest, senderIp, out)
                     return
                 }
             }
@@ -1054,6 +1098,33 @@ class TransferEngine(
                 "localIp" to if (senderIp != "0.0.0.0") senderIp else reportedLocalIp,
                 "localPort" to remotePort,
                 "internetCode" to remoteInternetCode
+            )
+        )
+    }
+
+    private fun handleIncomingCallSignal(
+        manifest: JSONObject,
+        senderIp: String,
+        out: DataOutputStream
+    ) {
+        val remoteName = manifest.optString("senderName", "").trim().ifEmpty { senderIp }
+        val remotePort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
+        val signalObj = manifest.optJSONObject("signal")
+        writeJsonFrame(out, JSONObject().apply {
+            put("ok", true)
+        })
+        if (signalObj == null) return
+        android.util.Log.d(
+            "BeamDropCall",
+            "recv callSignal kind=${signalObj.optString("kind")} from $senderIp:$remotePort"
+        )
+        onEvent(
+            "callSignal",
+            mapOf(
+                "peerIp" to senderIp,
+                "peerName" to remoteName,
+                "peerPort" to remotePort,
+                "signalJson" to signalObj.toString()
             )
         )
     }
@@ -1534,6 +1605,7 @@ class TransferEngine(
     fun destroy() {
         stopServer()
         executor.shutdownNow()
+        callSignalExecutor.shutdownNow()
     }
 
     private class CancelledException : Exception("Cancelled")

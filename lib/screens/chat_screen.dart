@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/models.dart';
 import '../state/app_controller.dart';
 import '../utils/formatters.dart';
+import '../widgets/custom_list_sheets.dart';
 import '../widgets/image_preview_screen.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -26,6 +27,8 @@ class _ChatScreenState extends State<ChatScreen> {
   int _lastMessageCount = 0;
   bool _lastTypingVisible = false;
   bool _isLocalTyping = false;
+  bool _hasComposerText = false;
+  bool _showScrollToBottom = false;
   DateTime? _lastTypingSentAt;
   Timer? _typingStopTimer;
 
@@ -34,6 +37,7 @@ class _ChatScreenState extends State<ChatScreen> {
     super.initState();
     _controller = Get.find<AppController>();
     _textController.addListener(_onTextChanged);
+    _scrollController.addListener(_onScrollChanged);
     // Defer reactive unread cleanup until after the first build frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -46,6 +50,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _typingStopTimer?.cancel();
     _textController.removeListener(_onTextChanged);
+    _scrollController.removeListener(_onScrollChanged);
     if (_isLocalTyping) {
       unawaited(_controller.setChatTyping(widget.peer, false));
     }
@@ -55,8 +60,21 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  void _onScrollChanged() {
+    if (!_scrollController.hasClients) return;
+    final distanceFromBottom =
+        _scrollController.position.maxScrollExtent - _scrollController.offset;
+    final shouldShow = distanceFromBottom > 240;
+    if (shouldShow != _showScrollToBottom && mounted) {
+      setState(() => _showScrollToBottom = shouldShow);
+    }
+  }
+
   void _onTextChanged() {
     final hasText = _textController.text.trim().isNotEmpty;
+    if (hasText != _hasComposerText && mounted) {
+      setState(() => _hasComposerText = hasText);
+    }
     if (!hasText) {
       _stopLocalTyping();
       return;
@@ -112,30 +130,121 @@ class _ChatScreenState extends State<ChatScreen> {
     return '$h:$m';
   }
 
+  String _formatDayLabel(int epochMs) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(dt.year, dt.month, dt.day);
+    final diff = today.difference(target).inDays;
+    if (diff == 0) return 'Today';
+    if (diff == 1) return 'Yesterday';
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${dt.day} ${months[dt.month - 1]}${dt.year != now.year ? ' ${dt.year}' : ''}';
+  }
+
+  bool _isSameDay(int aMs, int bMs) {
+    final a = DateTime.fromMillisecondsSinceEpoch(aMs);
+    final b = DateTime.fromMillisecondsSinceEpoch(bMs);
+    return a.year == b.year && a.month == b.month && a.day == b.day;
+  }
+
+  String _peerInitials(String name) {
+    final parts = name
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return '?';
+    if (parts.length == 1) {
+      return parts.first.substring(0, parts.first.length.clamp(1, 2)).toUpperCase();
+    }
+    return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final peer = widget.peer;
 
     return Scaffold(
+      backgroundColor: isDark
+          ? const Color(0xFF0C1219)
+          : scheme.surfaceContainerLowest,
       appBar: AppBar(
         titleSpacing: 0,
+        scrolledUnderElevation: 1,
+        backgroundColor: scheme.surface,
+        surfaceTintColor: Colors.transparent,
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(
+            height: 1,
+            color: scheme.outlineVariant.withValues(alpha: 0.35),
+          ),
+        ),
         title: Row(
           children: [
             Obx(() {
               final live = _controller.livePeerFor(peer);
-              return CircleAvatar(
-                radius: 18,
-                backgroundColor: scheme.primaryContainer,
-                child: Icon(
-                  live.transport == 'wifi_direct'
-                      ? Icons.phonelink_ring_rounded
-                      : (live.transport == 'internet'
-                          ? Icons.public_rounded
-                          : Icons.smartphone_rounded),
-                  size: 18,
-                  color: scheme.primary,
-                ),
+              final dotColor = switch (live.status) {
+                'connected' => const Color(0xFF22C55E),
+                'connecting' || 'reconnecting' || 'waiting_network' =>
+                  const Color(0xFFF59E0B),
+                _ => const Color(0xFF94A3B8),
+              };
+              final avatarColor = live.transport == 'internet'
+                  ? const Color(0xFF4F46E5)
+                  : (live.transport == 'wifi_direct'
+                      ? const Color(0xFF8B5CF6)
+                      : const Color(0xFF0E7490));
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          avatarColor,
+                          avatarColor.withValues(alpha: 0.72),
+                        ],
+                      ),
+                    ),
+                    child: Text(
+                      _peerInitials(peer.name),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: -1,
+                    bottom: -1,
+                    child: Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: dotColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: scheme.surface,
+                          width: 2,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               );
             }),
             const SizedBox(width: 10),
@@ -181,14 +290,107 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: 'Voice call',
+            onPressed: () => _controller.startVoiceOrVideoCall(
+              peer,
+              isVideo: false,
+            ),
+            icon: const Icon(Icons.call_rounded),
+          ),
+          IconButton(
+            tooltip: 'Video call',
+            onPressed: () => _controller.startVoiceOrVideoCall(
+              peer,
+              isVideo: true,
+            ),
+            icon: const Icon(Icons.videocam_rounded),
+          ),
+          IconButton(
             tooltip: 'Shared files',
             onPressed: () => _showSharedFilesSheet(context),
             icon: const Icon(Icons.folder_outlined),
+          ),
+          IconButton(
+            tooltip: 'Add to list',
+            onPressed: () => showManageChatListsSheet(
+              context,
+              _controller,
+              chatKey: peer.ip,
+              chatName: peer.name,
+            ),
+            icon: const Icon(Icons.playlist_add_rounded),
           ),
         ],
       ),
       body: Column(
         children: [
+          Obx(() {
+            final assignedLists = _controller.listsForChat(peer.ip);
+            if (assignedLists.isEmpty) return const SizedBox.shrink();
+            return Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                border: Border(
+                  bottom: BorderSide(
+                    color: scheme.outlineVariant.withValues(alpha: 0.25),
+                  ),
+                ),
+              ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final list in assignedLists) ...[
+                      InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () => showManageChatListsSheet(
+                          context,
+                          _controller,
+                          chatKey: peer.ip,
+                          chatName: peer.name,
+                        ),
+                        child: Container(
+                          margin: const EdgeInsets.only(right: 6),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Color(list.colorValue).withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: Color(list.colorValue),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                list.name,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(list.colorValue),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          }),
           Obx(() {
             final net = _controller.networkState.value;
             final msg = net.bannerMessage;
@@ -226,7 +428,17 @@ class _ChatScreenState extends State<ChatScreen> {
             );
           }),
           Expanded(
-            child: Obx(() {
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: CustomPaint(
+                    painter: _ChatDotPatternPainter(
+                      dotColor: (isDark ? Colors.white : scheme.primary)
+                          .withValues(alpha: isDark ? 0.045 : 0.06),
+                    ),
+                  ),
+                ),
+                Obx(() {
               final timeline = _controller.timelineForPeer(peer.ip);
               final typing = _controller.isPeerTyping(peer.ip);
 
@@ -289,88 +501,197 @@ class _ChatScreenState extends State<ChatScreen> {
 
               return ListView.builder(
                 controller: _scrollController,
-                padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
                 itemCount: timeline.length + (typing ? 1 : 0),
                 itemBuilder: (context, index) {
                   if (typing && index == timeline.length) {
                     return _TypingBubble(peerName: peer.name);
                   }
                   final item = timeline[index];
+                  final showDayHeader = index == 0 ||
+                      !_isSameDay(
+                        timeline[index - 1].timestampMs,
+                        item.timestampMs,
+                      );
+
+                  Widget content;
                   if (item.activeTransfer != null) {
-                    return _buildActiveTransferBubble(
+                    content = _buildActiveTransferBubble(
                       context,
                       item.activeTransfer!,
                     );
+                  } else if (item.transfer != null) {
+                    content = _buildTransferBubble(context, item.transfer!);
+                  } else {
+                    content = _buildMessageBubble(
+                      context,
+                      item.message!,
+                      showStatusLabel: index == lastSentIndex,
+                    );
                   }
-                  if (item.transfer != null) {
-                    return _buildTransferBubble(context, item.transfer!);
-                  }
-                  return _buildMessageBubble(
-                    context,
-                    item.message!,
-                    showStatusLabel: index == lastSentIndex,
+
+                  if (!showDayHeader) return content;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          margin: const EdgeInsets.only(top: 6, bottom: 12),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.surfaceContainerHigh
+                                .withValues(alpha: 0.9),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            _formatDayLabel(item.timestampMs),
+                            style:
+                                Theme.of(context).textTheme.labelSmall?.copyWith(
+                                      color: scheme.onSurfaceVariant,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 11,
+                                    ),
+                          ),
+                        ),
+                      ),
+                      content,
+                    ],
                   );
                 },
               );
             }),
-          ),
-          Container(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-            decoration: BoxDecoration(
-              color: scheme.surface,
-              border: Border(
-                top: BorderSide(
-                  color: scheme.outlineVariant.withValues(alpha: 0.45),
-                ),
-              ),
-            ),
-            child: SafeArea(
-              top: false,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  IconButton.filledTonal(
-                    tooltip: 'Attach files or apps',
-                    onPressed: () => _showAttachSheet(context),
-                    icon: const Icon(Icons.attach_file_rounded),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: TextField(
-                      controller: _textController,
-                      minLines: 1,
-                      maxLines: 4,
-                      textCapitalization: TextCapitalization.sentences,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => unawaited(_send()),
-                      decoration: InputDecoration(
-                        hintText: 'Message ${peer.name}...',
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
+                if (_showScrollToBottom)
+                  Positioned(
+                    right: 14,
+                    bottom: 12,
+                    child: Material(
+                      color: isDark
+                          ? const Color(0xFF1F2A38)
+                          : scheme.surface,
+                      elevation: 3,
+                      shadowColor: Colors.black26,
+                      shape: CircleBorder(
+                        side: BorderSide(
+                          color: scheme.outlineVariant.withValues(alpha: 0.4),
                         ),
-                        filled: true,
-                        fillColor: scheme.surfaceContainerLow,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          borderSide: BorderSide(
-                            color: scheme.outlineVariant.withValues(alpha: 0.5),
-                          ),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          borderSide: BorderSide(
-                            color: scheme.outlineVariant.withValues(alpha: 0.45),
+                      ),
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: _scrollToBottom,
+                        child: Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Icon(
+                            Icons.keyboard_arrow_down_rounded,
+                            size: 22,
+                            color: scheme.onSurface,
                           ),
                         ),
                       ),
                     ),
                   ),
+              ],
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? const Color(0xFF1A2330)
+                            : scheme.surface,
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                          color: scheme.outlineVariant.withValues(alpha: 0.38),
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.22 : 0.05,
+                            ),
+                            blurRadius: 10,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          IconButton(
+                            tooltip: 'Attach files or apps',
+                            onPressed: () => _showAttachSheet(context),
+                            icon: Icon(
+                              Icons.attach_file_rounded,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          Expanded(
+                            child: TextField(
+                              controller: _textController,
+                              minLines: 1,
+                              maxLines: 5,
+                              textCapitalization: TextCapitalization.sentences,
+                              textInputAction: TextInputAction.send,
+                              onSubmitted: (_) => unawaited(_send()),
+                              decoration: InputDecoration(
+                                hintText: 'Message ${peer.name}...',
+                                hintStyle: TextStyle(
+                                  color: scheme.onSurfaceVariant
+                                      .withValues(alpha: 0.75),
+                                ),
+                                border: InputBorder.none,
+                                isDense: true,
+                                contentPadding: const EdgeInsets.fromLTRB(
+                                  2,
+                                  13,
+                                  14,
+                                  13,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                   const SizedBox(width: 8),
-                  IconButton.filled(
-                    tooltip: 'Send message',
-                    onPressed: () => unawaited(_send()),
-                    icon: const Icon(Icons.send_rounded),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOut,
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _hasComposerText
+                          ? scheme.primary
+                          : scheme.primary.withValues(alpha: 0.72),
+                      boxShadow: [
+                        BoxShadow(
+                          color: scheme.primary.withValues(
+                            alpha: _hasComposerText ? 0.35 : 0.16,
+                          ),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: IconButton(
+                      tooltip: 'Send message',
+                      onPressed: () => unawaited(_send()),
+                      icon: Icon(
+                        Icons.send_rounded,
+                        color: scheme.onPrimary,
+                        size: 21,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -1541,20 +1862,122 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  Widget _buildCallEventBubble(BuildContext context, ChatMessage msg) {
+    final meta = msg.callMeta!;
+    final scheme = Theme.of(context).colorScheme;
+    final isOutgoing = meta.direction == 'outgoing';
+    final isBad = meta.isMissedOrFailed;
+    final accent = isBad ? scheme.error : const Color(0xFF16A34A);
+    final dirIcon = isBad
+        ? (isOutgoing ? Icons.call_made_rounded : Icons.call_missed_rounded)
+        : (isOutgoing ? Icons.call_made_rounded : Icons.call_received_rounded);
+    final subtitle = switch (meta.outcome) {
+      'answered' => meta.formattedDuration.isNotEmpty
+          ? meta.formattedDuration
+          : 'Answered',
+      'missed' => 'Missed',
+      'declined' => 'Declined',
+      'cancelled' => isOutgoing ? 'No answer' : 'Missed',
+      'busy' => 'Busy',
+      'failed' => 'Failed',
+      _ => meta.outcome,
+    };
+
+    return Align(
+      alignment: isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        constraints: BoxConstraints(
+          maxWidth: MediaQuery.of(context).size.width * 0.72,
+        ),
+        child: Material(
+          color: scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(16),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: () => _controller.startVoiceOrVideoCall(
+              widget.peer,
+              isVideo: meta.isVideo,
+            ),
+            onLongPress: () => _showMessageActions(context, msg),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircleAvatar(
+                    radius: 19,
+                    backgroundColor: accent.withValues(alpha: 0.14),
+                    child: Icon(
+                      meta.isVideo ? Icons.videocam_rounded : Icons.call_rounded,
+                      size: 20,
+                      color: accent,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          meta.title,
+                          style: const TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(dirIcon, size: 13, color: accent),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                '$subtitle · ${_formatClock(msg.timestampMs)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .labelSmall
+                                    ?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    meta.isVideo ? Icons.videocam_outlined : Icons.call_outlined,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildMessageBubble(
     BuildContext context,
     ChatMessage msg, {
     required bool showStatusLabel,
   }) {
+    if (msg.isCallEvent) {
+      return _buildCallEventBubble(context, msg);
+    }
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isSent = msg.isSent;
     final isFailed = msg.status == 'failed';
     final isRead = msg.status == 'read';
 
-    final bubbleColor = isSent
-        ? (isFailed ? scheme.errorContainer : scheme.primary)
-        : scheme.surfaceContainerHighest;
     final textColor = isSent
         ? (isFailed ? scheme.onErrorContainer : scheme.onPrimary)
         : scheme.onSurface;
@@ -1594,16 +2017,48 @@ class _ChatScreenState extends State<ChatScreen> {
               : null,
           onLongPress: () => _showMessageActions(context, msg),
           child: Container(
-            margin: const EdgeInsets.only(bottom: 8),
-            padding: const EdgeInsets.fromLTRB(14, 9, 14, 7),
+            margin: const EdgeInsets.only(bottom: 7),
+            padding: const EdgeInsets.fromLTRB(14, 9, 13, 7),
             decoration: BoxDecoration(
-              color: bubbleColor,
+              color: isSent
+                  ? null
+                  : (isDark ? const Color(0xFF1A2330) : scheme.surface),
+              gradient: isSent
+                  ? (isFailed
+                      ? LinearGradient(
+                          colors: [scheme.errorContainer, scheme.errorContainer],
+                        )
+                      : LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            scheme.primary,
+                            scheme.primary.withValues(alpha: 0.86),
+                          ],
+                        ))
+                  : null,
               borderRadius: BorderRadius.only(
-                topLeft: const Radius.circular(18),
-                topRight: const Radius.circular(18),
-                bottomLeft: Radius.circular(isSent ? 18 : 4),
-                bottomRight: Radius.circular(isSent ? 4 : 18),
+                topLeft: const Radius.circular(20),
+                topRight: const Radius.circular(20),
+                bottomLeft: Radius.circular(isSent ? 20 : 5),
+                bottomRight: Radius.circular(isSent ? 5 : 20),
               ),
+              border: isSent
+                  ? null
+                  : Border.all(
+                      color: scheme.outlineVariant.withValues(
+                        alpha: isDark ? 0.18 : 0.32,
+                      ),
+                    ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: isDark ? 0.2 : 0.04,
+                  ),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ],
             ),
             child: Column(
               crossAxisAlignment:
@@ -1655,6 +2110,27 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 }
 
+class _ChatDotPatternPainter extends CustomPainter {
+  const _ChatDotPatternPainter({required this.dotColor});
+
+  final Color dotColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = dotColor;
+    const spacing = 22.0;
+    for (var y = spacing / 2; y < size.height; y += spacing) {
+      for (var x = spacing / 2; x < size.width; x += spacing) {
+        canvas.drawCircle(Offset(x, y), 1.15, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ChatDotPatternPainter oldDelegate) =>
+      oldDelegate.dotColor != dotColor;
+}
+
 class _TypingBubble extends StatefulWidget {
   const _TypingBubble({required this.peerName});
 
@@ -1686,19 +2162,32 @@ class _TypingBubbleState extends State<_TypingBubble>
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Align(
       alignment: Alignment.centerLeft,
       child: Container(
         margin: const EdgeInsets.only(bottom: 8),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
-          color: scheme.surfaceContainerHighest,
+          color: isDark ? const Color(0xFF1A2330) : scheme.surface,
           borderRadius: const BorderRadius.only(
-            topLeft: Radius.circular(18),
-            topRight: Radius.circular(18),
-            bottomLeft: Radius.circular(4),
-            bottomRight: Radius.circular(18),
+            topLeft: Radius.circular(20),
+            topRight: Radius.circular(20),
+            bottomLeft: Radius.circular(5),
+            bottomRight: Radius.circular(20),
           ),
+          border: Border.all(
+            color: scheme.outlineVariant.withValues(
+              alpha: isDark ? 0.18 : 0.32,
+            ),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isDark ? 0.18 : 0.04),
+              blurRadius: 6,
+              offset: const Offset(0, 2),
+            ),
+          ],
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
