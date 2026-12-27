@@ -309,6 +309,40 @@ void main() {
       expect(decoded.localPort, 45454);
       expect(decoded.internetCode, '12345678');
     });
+
+    test('ChatMessage and GroupChat toMap round-trip for SQLite storage', () {
+      const member = GroupMember(ip: 'webrtc:12345678', name: 'Peer A', port: 0);
+      const group = GroupChat(
+        id: 'grp_1',
+        name: 'Team',
+        members: [member],
+        createdAtMs: 1700000000000,
+      );
+      final restoredGroup = GroupChat.fromMap(group.toMap());
+      expect(restoredGroup.id, 'grp_1');
+      expect(restoredGroup.name, 'Team');
+      expect(restoredGroup.members.single.ip, 'webrtc:12345678');
+
+      const msg = ChatMessage(
+        id: 'msg_1',
+        peerIp: 'webrtc:12345678',
+        peerName: 'Peer A',
+        peerPort: 0,
+        text: 'Stored locally',
+        direction: 'sent',
+        timestampMs: 1700000001000,
+        status: 'read',
+        groupId: 'grp_1',
+        groupName: 'Team',
+        groupMembers: [member],
+      );
+      final restoredMsg = ChatMessage.fromMap(msg.toMap());
+      expect(restoredMsg.id, 'msg_1');
+      expect(restoredMsg.text, 'Stored locally');
+      expect(restoredMsg.status, 'read');
+      expect(restoredMsg.groupId, 'grp_1');
+      expect(restoredMsg.groupMembers.single.name, 'Peer A');
+    });
   });
 
   group('BeamDropApp widget smoke test', () {
@@ -376,6 +410,8 @@ void main() {
             };
           case 'getPairedPeers':
             return '[]';
+          case 'getStoredChats':
+            return {'messages': <dynamic>[], 'groups': <dynamic>[], 'unread': <String, int>{}};
           case 'probeTcpPeer':
             return false;
           case 'sendPeerInfo':
@@ -540,6 +576,8 @@ void main() {
             };
           case 'getPairedPeers':
             return '[]';
+          case 'getStoredChats':
+            return {'messages': <dynamic>[], 'groups': <dynamic>[], 'unread': <String, int>{}};
           case 'probeTcpPeer':
             return false;
           case 'sendPeerInfo':
@@ -644,6 +682,8 @@ void main() {
             };
           case 'getPairedPeers':
             return '[]';
+          case 'getStoredChats':
+            return {'messages': <dynamic>[], 'groups': <dynamic>[], 'unread': <String, int>{}};
           case 'probeTcpPeer':
             return false;
           case 'sendPeerInfo':
@@ -885,6 +925,8 @@ void main() {
             };
           case 'getPairedPeers':
             return '[]';
+          case 'getStoredChats':
+            return {'messages': <dynamic>[], 'groups': <dynamic>[], 'unread': <String, int>{}};
           case 'probeTcpPeer':
             return false;
           case 'sendPeerInfo':
@@ -1049,6 +1091,8 @@ void main() {
             };
           case 'getPairedPeers':
             return '[]';
+          case 'getStoredChats':
+            return {'messages': <dynamic>[], 'groups': <dynamic>[], 'unread': <String, int>{}};
           case 'probeTcpPeer':
             return false;
           case 'sendPeerInfo':

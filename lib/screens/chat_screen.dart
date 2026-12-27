@@ -1333,9 +1333,6 @@ class _ChatScreenState extends State<ChatScreen> {
               onTap: () {
                 Clipboard.setData(ClipboardData(text: msg.text));
                 Navigator.of(ctx).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Message copied')),
-                );
               },
             ),
             ListTile(

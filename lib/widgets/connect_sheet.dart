@@ -181,13 +181,6 @@ Future<void> showInternetConnectDialog(
                                       text: formatNumericCode(generatedCode!),
                                     ),
                                   );
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(
-                                        'Copied ${formatNumericCode(generatedCode!)}',
-                                      ),
-                                    ),
-                                  );
                                 },
                                 icon: const Icon(Icons.copy_rounded, size: 18),
                                 label: const Text('Copy'),
@@ -505,9 +498,6 @@ Future<void> _connectFromQr(
       scanned.ip == current.primaryIp &&
       scanned.port == current.port;
   if (isSelfId || isSelfEndpoint) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text("That is this device's QR code")),
-    );
     return;
   }
 
@@ -715,9 +705,6 @@ Future<void> showDeviceReceiveSheet(
                       onPressed: () {
                         Clipboard.setData(ClipboardData(text: endpoint));
                         Navigator.of(ctx).pop();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('Copied $endpoint')),
-                        );
                       },
                       icon: const Icon(Icons.copy_rounded),
                       label: const Text('Copy IP:Port'),
@@ -732,15 +719,6 @@ Future<void> showDeviceReceiveSheet(
                           Clipboard.setData(ClipboardData(text: uri));
                         }
                         Navigator.of(ctx).pop();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              uri.isNotEmpty
-                                  ? 'Connection link copied'
-                                  : 'No active connection link yet',
-                            ),
-                          ),
-                        );
                       },
                       icon: const Icon(Icons.link_rounded),
                       label: const Text('Copy Link'),

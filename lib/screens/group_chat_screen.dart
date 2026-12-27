@@ -378,9 +378,6 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
               onTap: () {
                 Clipboard.setData(ClipboardData(text: msg.text));
                 Navigator.of(ctx).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Message copied')),
-                );
               },
             ),
             ListTile(

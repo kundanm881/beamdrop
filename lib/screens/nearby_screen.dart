@@ -661,9 +661,6 @@ class NearbyScreen extends GetView<AppController> {
             icon: const Icon(Icons.copy_rounded, size: 16),
             onPressed: () {
               Clipboard.setData(ClipboardData(text: value));
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('$label copied')),
-              );
             },
           ),
         ],

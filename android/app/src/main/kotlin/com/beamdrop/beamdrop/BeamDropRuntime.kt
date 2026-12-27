@@ -111,6 +111,7 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
     val mediaThumbnails: MediaThumbnailHelper = MediaThumbnailHelper(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
+    val chatDb: ChatDatabase = ChatDatabase(appContext)
     val networkMonitor: NetworkMonitor
     val discoveryManager: DeviceDiscoveryManager
     val transferEngine: TransferEngine
@@ -264,6 +265,15 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
             val ts = (payload["timestampMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
             val groupId = (payload["groupId"] as? String)?.trim()?.ifEmpty { null }
             val groupName = (payload["groupName"] as? String)?.trim()?.ifEmpty { null }
+            // Persist incoming chat immediately even when the Flutter UI is closed.
+            if (peerIp.isNotEmpty() && text.isNotEmpty()) {
+                val threadKey = if (groupId != null) "group:$groupId" else peerIp
+                try {
+                    chatDb.upsertMessage(threadKey, payload)
+                } catch (_: Exception) {
+                    // Guard against rare DB errors during shutdown
+                }
+            }
             val chatOpenInForeground = isUiResumed && !activeChatPeerIp.isNullOrBlank()
             if (!chatOpenInForeground && peerIp.isNotEmpty() && text.isNotEmpty()) {
                 val notifTitle = groupName ?: peerName
@@ -336,6 +346,11 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         networkMonitor.destroy()
         discoveryManager.destroy()
         transferEngine.destroy()
+        try {
+            chatDb.close()
+        } catch (_: Exception) {
+            // Ignore
+        }
         backgroundExecutor.shutdownNow()
     }
 }

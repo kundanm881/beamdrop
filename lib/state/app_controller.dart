@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:get/get.dart';
-import 'package:material_ui/material_ui.dart' show Color, Colors, ThemeMode;
+import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import '../models/models.dart';
 import '../screens/chat_screen.dart';
@@ -290,6 +290,7 @@ class AppController extends GetxController {
         _bridge.consumePendingSharedItems(),
         _bridge.getNetworkState(),
         _bridge.getPairedPeersJson(),
+        _bridge.getStoredChats(),
       ]);
 
       final info = results[0] as DeviceInfo;
@@ -307,6 +308,7 @@ class AppController extends GetxController {
       _lastHadInternet = net.hasInternet;
       _lastNetworkSig = net.signature;
       _loadPairedPeers(results[7] as String);
+      _hydrateStoredChats(results[8] as Map<dynamic, dynamic>?);
 
       final shared = results[5] as List<ShareItem>;
       if (shared.isNotEmpty) {
@@ -1028,6 +1030,60 @@ class AppController extends GetxController {
     await _internetService.completeOfferWithAnswer(answerCode);
   }
 
+  void _hydrateStoredChats(Map<dynamic, dynamic>? snapshot) {
+    if (snapshot == null) return;
+    final rawGroups = (snapshot['groups'] as List<dynamic>?) ?? const [];
+    for (final raw in rawGroups) {
+      if (raw is! Map) continue;
+      final group = GroupChat.fromMap(raw);
+      if (group.id.isNotEmpty) {
+        groupsById[group.id] = group;
+      }
+    }
+    if (rawGroups.isNotEmpty) groupsById.refresh();
+
+    final rawMessages = (snapshot['messages'] as List<dynamic>?) ?? const [];
+    for (final raw in rawMessages) {
+      if (raw is! Map) continue;
+      final msg = ChatMessage.fromMap(raw);
+      if (msg.id.isEmpty || msg.text.isEmpty) continue;
+      final rawThreadKey = (raw['threadKey'] as String?)?.trim() ?? '';
+      final threadKey = rawThreadKey.isNotEmpty
+          ? (rawThreadKey.startsWith('group:')
+              ? rawThreadKey
+              : canonicalPeerKeyFor(rawThreadKey))
+          : (msg.isGroup
+              ? 'group:${msg.groupId}'
+              : canonicalPeerKeyFor(msg.peerIp));
+      if (threadKey.isEmpty) continue;
+      final list = chatMessagesByPeer.putIfAbsent(threadKey, () => []);
+      if (list.any((m) => m.id == msg.id)) continue;
+      // Restore messages that were left in 'sending' when the app closed as
+      // 'failed' so the user can retry them cleanly (unless queued live).
+      final normalized =
+          (msg.isSent && msg.status == 'sending') ? msg.copyWith(status: 'failed') : msg;
+      list.add(normalized);
+      if (!threadKey.startsWith('group:') && !msg.isSent) {
+        _rememberChatPeer(threadKey, msg.peerName, msg.peerPort);
+      }
+    }
+    if (rawMessages.isNotEmpty) chatMessagesByPeer.refresh();
+
+    final rawUnread = snapshot['unread'];
+    if (rawUnread is Map) {
+      for (final entry in rawUnread.entries) {
+        final key = (entry.key as String?)?.trim() ?? '';
+        final count = (entry.value as num?)?.toInt() ?? 0;
+        if (key.isNotEmpty && count > 0) {
+          chatUnreadByPeer[key.startsWith('group:')
+              ? key
+              : canonicalPeerKeyFor(key)] = count;
+        }
+      }
+      if (rawUnread.isNotEmpty) chatUnreadByPeer.refresh();
+    }
+  }
+
   void _loadPairedPeers(String rawJson) {
     try {
       final decoded = jsonDecode(rawJson);
@@ -1712,13 +1768,15 @@ class AppController extends GetxController {
         name: msg.peerName,
         port: msg.peerPort,
       );
-      groupsById[gid] = GroupChat(
+      final updatedGroup = GroupChat(
         id: gid,
         name: msg.groupName ?? existingGroup?.name ?? 'Group Chat',
         members: memberMap.values.toList(),
         createdAtMs: existingGroup?.createdAtMs ?? msg.timestampMs,
       );
+      groupsById[gid] = updatedGroup;
       groupsById.refresh();
+      unawaited(_bridge.saveChatGroup(updatedGroup));
 
       final existing = List<ChatMessage>.from(
         chatMessagesByPeer[gKey] ?? const [],
@@ -1727,10 +1785,13 @@ class AppController extends GetxController {
       existing.add(msg);
       chatMessagesByPeer[gKey] = existing;
       chatMessagesByPeer.refresh();
+      unawaited(_bridge.saveChatMessage(gKey, msg));
 
       if (activeChatPeerIp.value != gKey) {
-        chatUnreadByPeer[gKey] = (chatUnreadByPeer[gKey] ?? 0) + 1;
+        final nextUnread = (chatUnreadByPeer[gKey] ?? 0) + 1;
+        chatUnreadByPeer[gKey] = nextUnread;
         chatUnreadByPeer.refresh();
+        unawaited(_bridge.setChatUnread(gKey, nextUnread));
       }
       if (parsed.peerIp.startsWith('webrtc:')) {
         unawaited(
@@ -1753,6 +1814,7 @@ class AppController extends GetxController {
     existing.add(msg);
     chatMessagesByPeer[msg.peerIp] = existing;
     chatMessagesByPeer.refresh();
+    unawaited(_bridge.saveChatMessage(msg.peerIp, msg));
 
     if (activeChatPeerIp.value == msg.peerIp) {
       unawaited(
@@ -1762,8 +1824,10 @@ class AppController extends GetxController {
         ),
       );
     } else {
-      chatUnreadByPeer[msg.peerIp] = (chatUnreadByPeer[msg.peerIp] ?? 0) + 1;
+      final nextUnread = (chatUnreadByPeer[msg.peerIp] ?? 0) + 1;
+      chatUnreadByPeer[msg.peerIp] = nextUnread;
       chatUnreadByPeer.refresh();
+      unawaited(_bridge.setChatUnread(msg.peerIp, nextUnread));
     }
     if (parsed.peerIp.startsWith('webrtc:')) {
       unawaited(
@@ -1797,17 +1861,18 @@ class AppController extends GetxController {
   void _markMessagesRead(String peerIp, Set<String> messageIds) {
     final existing = chatMessagesByPeer[peerIp];
     if (existing == null || existing.isEmpty) return;
-    var changed = false;
+    final markedIds = <String>[];
     final updated = existing.map((m) {
       if (m.isSent && m.status != 'read' && messageIds.contains(m.id)) {
-        changed = true;
+        markedIds.add(m.id);
         return m.copyWith(status: 'read', error: null);
       }
       return m;
     }).toList();
-    if (changed) {
+    if (markedIds.isNotEmpty) {
       chatMessagesByPeer[peerIp] = updated;
       chatMessagesByPeer.refresh();
+      unawaited(_bridge.markChatMessagesRead(markedIds));
     }
   }
 
@@ -1858,6 +1923,7 @@ class AppController extends GetxController {
     if (chatUnreadByPeer.containsKey(canonical)) {
       chatUnreadByPeer.remove(canonical);
       chatUnreadByPeer.refresh();
+      unawaited(_bridge.setChatUnread(canonical, 0));
     }
     final unreadIncomingIds = (chatMessagesByPeer[canonical] ?? const [])
         .where((m) => !m.isSent && !_sentReadIds.contains(m.id))
@@ -1898,6 +1964,7 @@ class AppController extends GetxController {
     chatUnreadByPeer.remove(peerIp);
     chatMessagesByPeer.refresh();
     chatUnreadByPeer.refresh();
+    unawaited(_bridge.clearChatThread(peerIp));
   }
 
   void deleteMessage(String threadKey, String messageId) {
@@ -1911,6 +1978,7 @@ class AppController extends GetxController {
     }
     chatMessagesByPeer.refresh();
     _sentReadIds.remove(messageId);
+    unawaited(_bridge.deleteChatMessage(messageId));
   }
 
   Future<void> deleteTransferRecord(String recordId) async {
@@ -1983,6 +2051,7 @@ class AppController extends GetxController {
     );
     groupsById[id] = group;
     groupsById.refresh();
+    unawaited(_bridge.saveChatGroup(group));
     return group;
   }
 
@@ -1993,6 +2062,7 @@ class AppController extends GetxController {
     if (chatUnreadByPeer.containsKey(key)) {
       chatUnreadByPeer.remove(key);
       chatUnreadByPeer.refresh();
+      unawaited(_bridge.setChatUnread(key, 0));
     }
   }
 
@@ -2009,6 +2079,7 @@ class AppController extends GetxController {
     groupsById.remove(groupId);
     groupsById.refresh();
     clearChat(key);
+    unawaited(_bridge.deleteChatGroup(groupId));
     _showNotice('Group deleted');
   }
 
@@ -2226,6 +2297,7 @@ class AppController extends GetxController {
     list.add(msg);
     chatMessagesByPeer[msg.peerIp] = list;
     chatMessagesByPeer.refresh();
+    unawaited(_bridge.saveChatMessage(msg.peerIp, msg));
   }
 
   void _updateChatMessage(String peerIp, ChatMessage updated) {
@@ -2237,18 +2309,17 @@ class AppController extends GetxController {
     list[idx] = updated;
     chatMessagesByPeer[peerIp] = list;
     chatMessagesByPeer.refresh();
+    unawaited(
+      _bridge.updateChatStatus(
+        updated.id,
+        updated.status,
+        error: updated.error,
+      ),
+    );
   }
 
   void _showNotice(String message, {bool isError = false}) {
-    if (Get.overlayContext == null) return;
-    Get.snackbar(
-      isError ? 'Notice' : 'BeamDrop',
-      message,
-      snackPosition: SnackPosition.BOTTOM,
-      duration: const Duration(seconds: 3),
-      backgroundColor: isError ? const Color(0xFFB91C1C) : null,
-      colorText: isError ? Colors.white : null,
-    );
+    // Snackbars intentionally disabled.
   }
 
   @override

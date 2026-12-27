@@ -542,6 +542,83 @@ class MainActivity : FlutterActivity() {
                 result.success(true)
             }
 
+            "getStoredChats" -> {
+                backgroundExecutor.execute {
+                    val snapshot = runtime.chatDb.loadSnapshot()
+                    runOnUiThread { result.success(snapshot) }
+                }
+            }
+
+            "saveChatMessage" -> {
+                val threadKey = call.argument<String>("threadKey") ?: ""
+                @Suppress("UNCHECKED_CAST")
+                val message = call.argument<Map<String, Any?>>("message") ?: emptyMap()
+                backgroundExecutor.execute {
+                    runtime.chatDb.upsertMessage(threadKey, message)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "updateChatStatus" -> {
+                val id = call.argument<String>("id") ?: ""
+                val status = call.argument<String>("status") ?: "sent"
+                val error = call.argument<String>("error")
+                backgroundExecutor.execute {
+                    runtime.chatDb.updateMessageStatus(id, status, error)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "markChatMessagesRead" -> {
+                val ids = call.argument<List<String>>("ids") ?: emptyList()
+                backgroundExecutor.execute {
+                    runtime.chatDb.markMessagesRead(ids)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "deleteChatMessage" -> {
+                val id = call.argument<String>("id") ?: ""
+                backgroundExecutor.execute {
+                    runtime.chatDb.deleteMessage(id)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "clearChatThread" -> {
+                val threadKey = call.argument<String>("threadKey") ?: ""
+                backgroundExecutor.execute {
+                    runtime.chatDb.deleteThread(threadKey)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "saveChatGroup" -> {
+                @Suppress("UNCHECKED_CAST")
+                val group = call.argument<Map<String, Any?>>("group") ?: emptyMap()
+                backgroundExecutor.execute {
+                    runtime.chatDb.upsertGroup(group)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "deleteChatGroup" -> {
+                val id = call.argument<String>("id") ?: ""
+                backgroundExecutor.execute {
+                    runtime.chatDb.deleteGroup(id)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
+            "setChatUnread" -> {
+                val threadKey = call.argument<String>("threadKey") ?: ""
+                val count = call.argument<Int>("count") ?: 0
+                backgroundExecutor.execute {
+                    runtime.chatDb.setUnreadCount(threadKey, count)
+                    runOnUiThread { result.success(true) }
+                }
+            }
+
             else -> result.notImplemented()
         }
     }

@@ -566,6 +566,28 @@ class GroupChat {
       createdAtMs: createdAtMs,
     );
   }
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'name': name,
+        'members': members.map((m) => m.toMap()).toList(),
+        'createdAtMs': createdAtMs,
+      };
+
+  factory GroupChat.fromMap(Map<dynamic, dynamic> map) {
+    final rawMembers = (map['members'] as List<dynamic>?) ?? const [];
+    return GroupChat(
+      id: (map['id'] as String?) ?? '',
+      name: (map['name'] as String?) ?? 'Group Chat',
+      members: rawMembers
+          .whereType<Map<dynamic, dynamic>>()
+          .map(GroupMember.fromMap)
+          .where((m) => m.ip.isNotEmpty)
+          .toList(),
+      createdAtMs: ((map['createdAtMs'] as num?)?.toInt()) ??
+          DateTime.now().millisecondsSinceEpoch,
+    );
+  }
 }
 
 class ChatMessage {
@@ -621,6 +643,22 @@ class ChatMessage {
       groupMembers: groupMembers,
     );
   }
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'peerIp': peerIp,
+        'peerName': peerName,
+        'peerPort': peerPort,
+        'text': text,
+        'direction': direction,
+        'timestampMs': timestampMs,
+        'status': status,
+        'error': error,
+        'groupId': groupId,
+        'groupName': groupName,
+        if (groupMembers.isNotEmpty)
+          'groupMembers': groupMembers.map((m) => m.toMap()).toList(),
+      };
 
   factory ChatMessage.fromMap(Map<dynamic, dynamic> map) {
     final rawMembers = map['groupMembers'] as List<dynamic>?;

@@ -594,4 +594,75 @@ class NativeBridge {
       // Ignore on unsupported/mock channels
     }
   }
+
+  Future<Map<dynamic, dynamic>?> getStoredChats() async {
+    try {
+      return await _method.invokeMapMethod<dynamic, dynamic>('getStoredChats');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveChatMessage(String threadKey, ChatMessage msg) async {
+    try {
+      await _method.invokeMethod('saveChatMessage', {
+        'threadKey': threadKey,
+        'message': msg.toMap(),
+      });
+    } catch (_) {}
+  }
+
+  Future<void> updateChatStatus(
+    String id,
+    String status, {
+    String? error,
+  }) async {
+    try {
+      await _method.invokeMethod('updateChatStatus', {
+        'id': id,
+        'status': status,
+        'error': error,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> markChatMessagesRead(List<String> ids) async {
+    if (ids.isEmpty) return;
+    try {
+      await _method.invokeMethod('markChatMessagesRead', {'ids': ids});
+    } catch (_) {}
+  }
+
+  Future<void> deleteChatMessage(String id) async {
+    try {
+      await _method.invokeMethod('deleteChatMessage', {'id': id});
+    } catch (_) {}
+  }
+
+  Future<void> clearChatThread(String threadKey) async {
+    try {
+      await _method.invokeMethod('clearChatThread', {'threadKey': threadKey});
+    } catch (_) {}
+  }
+
+  Future<void> saveChatGroup(GroupChat group) async {
+    try {
+      await _method.invokeMethod('saveChatGroup', {'group': group.toMap()});
+    } catch (_) {}
+  }
+
+  Future<void> deleteChatGroup(String id) async {
+    try {
+      await _method.invokeMethod('deleteChatGroup', {'id': id});
+    } catch (_) {}
+  }
+
+  Future<void> setChatUnread(String threadKey, int count) async {
+    try {
+      await _method.invokeMethod('setChatUnread', {
+        'threadKey': threadKey,
+        'count': count,
+      });
+    } catch (_) {}
+  }
 }
