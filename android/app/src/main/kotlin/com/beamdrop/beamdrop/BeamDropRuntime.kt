@@ -112,6 +112,7 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     val mediaThumbnails: MediaThumbnailHelper = MediaThumbnailHelper(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
     val chatDb: ChatDatabase = ChatDatabase(appContext)
+    val engineHost: BeamDropEngineHost by lazy { BeamDropEngineHost(appContext, this) }
     val networkMonitor: NetworkMonitor
     val discoveryManager: DeviceDiscoveryManager
     val transferEngine: TransferEngine
@@ -135,6 +136,7 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var keepAliveWifiLock: WifiManager.WifiLock? = null
 
     init {
         discoveryManager = DeviceDiscoveryManager(
@@ -181,6 +183,27 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
 
     fun setBackgroundEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(BeamProtocol.KEY_BACKGROUND_ENABLED, enabled).apply()
+    }
+
+    fun getThemeMode(): String =
+        prefs.getString(BeamProtocol.KEY_THEME_MODE, "system") ?: "system"
+
+    fun setThemeMode(mode: String): String {
+        val clean = when (mode.trim().lowercase()) {
+            "light" -> "light"
+            "dark" -> "dark"
+            else -> "system"
+        }
+        prefs.edit().putString(BeamProtocol.KEY_THEME_MODE, clean).apply()
+        return clean
+    }
+
+    fun getIncludeSystemApps(): Boolean =
+        prefs.getBoolean(BeamProtocol.KEY_INCLUDE_SYSTEM_APPS, false)
+
+    fun setIncludeSystemApps(include: Boolean): Boolean {
+        prefs.edit().putBoolean(BeamProtocol.KEY_INCLUDE_SYSTEM_APPS, include).apply()
+        return include
     }
 
     fun ensureServerStarted() {
@@ -242,6 +265,37 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
 
     fun attachServiceStateListener(listener: ((String) -> Unit)?) {
         serviceStateListener = listener
+    }
+
+    fun updateServiceStatus(text: String, keepAlive: Boolean = false) {
+        if (text.isNotBlank()) {
+            serviceStateListener?.invoke(text)
+        }
+        setKeepAliveWifiLock(keepAlive && isBackgroundEnabled())
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setKeepAliveWifiLock(active: Boolean) {
+        try {
+            if (active) {
+                if (keepAliveWifiLock == null) {
+                    val wm = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    keepAliveWifiLock = wm.createWifiLock(lockMode, "BeamDrop::KeepAliveWifiLock")
+                }
+                if (keepAliveWifiLock?.isHeld == false) {
+                    keepAliveWifiLock?.acquire()
+                }
+            } else {
+                if (keepAliveWifiLock?.isHeld == true) keepAliveWifiLock?.release()
+            }
+        } catch (_: Exception) {
+            // Safe guard for lock operations
+        }
     }
 
     fun consumePendingChatMessages(): List<Map<String, Any?>> {
@@ -341,6 +395,8 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
 
     private fun shutdown() {
         setTransferLocksActive(false)
+        setKeepAliveWifiLock(false)
+        engineHost.destroy()
         uiEventListener = null
         serviceStateListener = null
         networkMonitor.destroy()

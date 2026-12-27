@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
@@ -12,7 +13,7 @@ import '../services/native_bridge.dart';
 import '../utils/formatters.dart';
 import '../widgets/incoming_transfer_dialog.dart';
 
-class AppController extends GetxController {
+class AppController extends GetxController with WidgetsBindingObserver {
   AppController({NativeBridge? bridge}) : _bridge = bridge ?? NativeBridge.instance;
 
   final NativeBridge _bridge;
@@ -26,7 +27,6 @@ class AppController extends GetxController {
   final lanDiscovering = false.obs;
   final p2pDiscovering = false.obs;
   final serverRunning = true.obs;
-  final autoAccept = false.obs;
   final backgroundEnabled = true.obs;
   final backgroundServiceRunning = false.obs;
   final themeMode = ThemeMode.system.obs;
@@ -61,7 +61,6 @@ class AppController extends GetxController {
   final Set<String> _fetchingThumbs = {};
 
   final stagedItems = <ShareItem>[].obs;
-  final selectedAppPackages = <String>{}.obs;
   final activeTransfers = <String, TransferProgress>{}.obs;
   final Map<String, ({PeerDevice peer, List<ShareItem> items})>
       _sentItemsByBatch = {};
@@ -81,18 +80,13 @@ class AppController extends GetxController {
 
   String? _shownIncomingBatchId;
 
-  int get totalStagedBytes =>
-      stagedItems.fold<int>(0, (sum, item) => sum + item.size);
-
   bool get hasActiveTransfers =>
       activeTransfers.values.any((t) => !t.isFinished);
-
-  int get activeTransferCount =>
-      activeTransfers.values.where((t) => !t.isFinished).length;
 
   @override
   void onInit() {
     super.onInit();
+    WidgetsBinding.instance.addObserver(this);
     _internetService = InternetP2PService(
       bridge: _bridge,
       isInternetAvailable: () => networkState.value.hasInternet,
@@ -164,7 +158,6 @@ class AppController extends GetxController {
         unawaited(_bridge.sendPeerInfo(targetIp: localIp, targetPort: localPort));
         unawaited(_flushQueuedLocalChats(key));
         currentTabIndex.value = 1;
-        _showNotice('Same network detected — connected locally to $name');
       },
       onPeerConnected: (peer) {
         final existingIdx = internetPeers.indexWhere((p) => p.ip == peer.ip);
@@ -192,9 +185,9 @@ class AppController extends GetxController {
           unawaited(_flushQueuedLocalChats(key));
           if (!wasConnected) {
             currentTabIndex.value = 1; // Show Chats tab when connected
-            _showNotice('Connected to ${peer.name} over Internet');
           }
         }
+        _syncBackgroundNotification();
       },
       onPeerDisconnected: (peerCode) {
         final key = InternetP2PService.peerIpForCode(peerCode);
@@ -206,6 +199,7 @@ class AppController extends GetxController {
               : 'waiting_network';
           peerStatusByKey.refresh();
         }
+        _syncBackgroundNotification();
       },
       onChatMessage: _ingestIncomingChatMessage,
       onChatAck: (peerIp, messageId, status) {
@@ -262,11 +256,7 @@ class AppController extends GetxController {
                 error: progress.error,
               );
         activeTransfers[mapped.batchId] = mapped;
-        if (mapped.status == 'failed') {
-          _showNotice(mapped.error ?? 'Transfer failed', isError: true);
-        }
       },
-      onNotice: (msg, {isError = false}) => _showNotice(msg, isError: isError),
     );
     unawaited(init());
   }
@@ -311,9 +301,10 @@ class AppController extends GetxController {
       final info = results[0] as DeviceInfo;
       deviceInfo.value = info;
       _internetService.setSelfName(info.name);
-      autoAccept.value = info.autoAccept;
       backgroundEnabled.value = info.backgroundEnabled;
       backgroundServiceRunning.value = info.backgroundServiceRunning;
+      themeMode.value = _parseThemeMode(info.themeMode);
+      includeSystemApps.value = info.includeSystemApps;
       internetCode.value = info.internetCode;
       permissions.value = results[1] as PermissionState;
       peers.assignAll(results[2] as List<PeerDevice>);
@@ -330,7 +321,6 @@ class AppController extends GetxController {
       if (shared.isNotEmpty) {
         addStagedItems(shared);
         currentTabIndex.value = 0;
-        _showNotice('${shared.length} shared item(s) ready — tap a device to send');
       }
 
       if (!permissions.value.allCoreGranted) {
@@ -354,8 +344,9 @@ class AppController extends GetxController {
       if (info.internetCode.isNotEmpty) {
         unawaited(ensureDefaultInternetPeering());
       }
-    } catch (e) {
-      _showNotice('Initialization notice: $e', isError: true);
+      _syncBackgroundNotification();
+    } catch (_) {
+      // Ignore startup errors; subsequent refresh calls will retry.
     }
   }
 
@@ -438,8 +429,6 @@ class AppController extends GetxController {
           p2pDiscovering.value =
               (event.data['p2pDiscovering'] as bool?) ?? p2pDiscovering.value;
         }
-        final err = event.data['error'] as String?;
-        if (err != null) _showNotice(err, isError: true);
         break;
 
       case 'wifiDirectState':
@@ -493,11 +482,6 @@ class AppController extends GetxController {
                 error: progress.error,
               );
         activeTransfers[mapped.batchId] = mapped;
-        if (mapped.status == 'failed') {
-          _showNotice(mapped.error ?? 'Transfer failed', isError: true);
-        } else if (mapped.status == 'declined') {
-          _showNotice('${mapped.peerName} declined the transfer', isError: true);
-        }
         break;
 
       case 'historyUpdated':
@@ -526,7 +510,6 @@ class AppController extends GetxController {
         if (items.isNotEmpty) {
           addStagedItems(items);
           setTab(0);
-          _showNotice('${items.length} file(s) ready — tap a device to send');
         }
         break;
 
@@ -557,13 +540,6 @@ class AppController extends GetxController {
 
       case 'openChat':
         _openChatFromPayload(event.data);
-        break;
-
-      case 'error':
-        final msg = event.data['message'] as String?;
-        if (msg != null && msg.isNotEmpty) {
-          _showNotice(msg, isError: true);
-        }
         break;
     }
   }
@@ -600,9 +576,22 @@ class AppController extends GetxController {
     currentTabIndex.value = index;
   }
 
+  ThemeMode _parseThemeMode(String raw) => switch (raw.toLowerCase()) {
+        'light' => ThemeMode.light,
+        'dark' => ThemeMode.dark,
+        _ => ThemeMode.system,
+      };
+
+  String _themeModeToString(ThemeMode mode) => switch (mode) {
+        ThemeMode.light => 'light',
+        ThemeMode.dark => 'dark',
+        ThemeMode.system => 'system',
+      };
+
   void setThemeMode(ThemeMode mode) {
     if (themeMode.value == mode) return;
     themeMode.value = mode;
+    unawaited(_bridge.setThemeMode(_themeModeToString(mode)));
   }
 
   Future<void> refreshDeviceInfo() async {
@@ -613,19 +602,6 @@ class AppController extends GetxController {
       permissions.value = await _bridge.getPermissions();
     } catch (_) {
       // Ignore transient lookup errors
-    }
-  }
-
-  Future<void> updateDeviceName(String name) async {
-    final trimmed = name.trim();
-    if (trimmed.isEmpty) return;
-    try {
-      final info = await _bridge.setDeviceName(trimmed);
-      deviceInfo.value = info;
-      _internetService.setSelfName(info.name);
-      _showNotice('Device renamed to $trimmed');
-    } catch (e) {
-      _showNotice('Could not rename device: $e', isError: true);
     }
   }
 
@@ -646,17 +622,8 @@ class AppController extends GetxController {
       );
       deviceInfo.value = info;
       _internetService.setSelfName(info.name);
-      _showNotice('Profile updated');
-    } catch (e) {
-      _showNotice('Could not update profile: $e', isError: true);
-    }
-  }
-
-  Future<void> setAutoAccept(bool value) async {
-    try {
-      autoAccept.value = await _bridge.setAutoAccept(value);
-    } catch (e) {
-      _showNotice('Could not update auto-accept: $e', isError: true);
+    } catch (_) {
+      // Ignore profile update failure.
     }
   }
 
@@ -665,24 +632,16 @@ class AppController extends GetxController {
       final res = await _bridge.setBackgroundService(enabled);
       backgroundEnabled.value = res.enabled;
       backgroundServiceRunning.value = res.running;
-      _showNotice(
-        res.enabled
-            ? 'Background service enabled'
-            : 'Background service stopped',
-      );
-    } catch (e) {
-      _showNotice('Could not update background service: $e', isError: true);
+    } catch (_) {
+      // Ignore background toggle failure.
     }
   }
 
   Future<void> requestPermissions() async {
     try {
       permissions.value = await _bridge.requestPermissions();
-      if (permissions.value.allCoreGranted) {
-        _showNotice('Permissions granted');
-      }
-    } catch (e) {
-      _showNotice('Permission request failed: $e', isError: true);
+    } catch (_) {
+      // Ignore permission request failure.
     }
   }
 
@@ -694,8 +653,8 @@ class AppController extends GetxController {
       await _bridge.startDiscovery(mode: mode);
       peers.assignAll(await _bridge.getPeers());
       deviceInfo.value = await _bridge.getDeviceInfo();
-    } catch (e) {
-      _showNotice('Discovery error: $e', isError: true);
+    } catch (_) {
+      // Ignore discovery errors.
     }
   }
 
@@ -711,16 +670,8 @@ class AppController extends GetxController {
 
   Future<void> connectWifiDirect(PeerDevice peer) async {
     final addr = peer.deviceAddress;
-    if (addr == null || addr.isEmpty) {
-      _showNotice('No Wi-Fi Direct address available', isError: true);
-      return;
-    }
-    final res = await _bridge.connectWifiDirect(addr);
-    if (res.ok) {
-      _showNotice('Wi-Fi Direct invitation sent to ${peer.name}');
-    } else {
-      _showNotice(res.error ?? 'Failed to connect', isError: true);
-    }
+    if (addr == null || addr.isEmpty) return;
+    await _bridge.connectWifiDirect(addr);
   }
 
   final creatingWifiDirectGroup = false.obs;
@@ -731,26 +682,17 @@ class AppController extends GetxController {
     try {
       final res = await _bridge.createWifiDirectGroup();
       if (res.ok) {
-        _showNotice('Wi-Fi Direct group created!');
         await refreshDeviceInfo();
-      } else {
-        _showNotice(
-          res.error ?? 'Could not create Wi-Fi Direct group',
-          isError: true,
-        );
       }
-    } catch (e) {
-      _showNotice('Wi-Fi Direct error: $e', isError: true);
+    } catch (_) {
+      // Ignore Wi-Fi Direct errors.
     } finally {
       creatingWifiDirectGroup.value = false;
     }
   }
 
   Future<void> disconnectWifiDirect() async {
-    final ok = await _bridge.disconnectWifiDirect();
-    if (ok) {
-      _showNotice('Disconnected from Wi-Fi Direct group');
-    }
+    await _bridge.disconnectWifiDirect();
   }
 
   Future<PeerDevice?> addManualPeer({
@@ -786,10 +728,8 @@ class AppController extends GetxController {
           }
         }),
       );
-      _showNotice('Added ${peer.name} (${peer.ip})');
       return peer;
-    } catch (e) {
-      _showNotice('Could not add device: $e', isError: true);
+    } catch (_) {
       return null;
     }
   }
@@ -805,6 +745,7 @@ class AppController extends GetxController {
   }) async {
     if (includeSystem != null) {
       includeSystemApps.value = includeSystem;
+      unawaited(_bridge.setIncludeSystemApps(includeSystem));
     }
     loadingApps.value = true;
     try {
@@ -814,8 +755,8 @@ class AppController extends GetxController {
       );
       installedApps.assignAll(apps);
       _appsLoadedOnce = true;
-    } catch (e) {
-      _showNotice('Could not list apps: $e', isError: true);
+    } catch (_) {
+      // Ignore app listing errors.
     } finally {
       loadingApps.value = false;
     }
@@ -870,74 +811,20 @@ class AppController extends GetxController {
     );
   }
 
-  bool isAppSelected(String packageName) =>
-      selectedAppPackages.contains(packageName);
-
-  void toggleAppSelection(InstalledApp app) {
-    if (selectedAppPackages.contains(app.packageName)) {
-      selectedAppPackages.remove(app.packageName);
-      stagedItems.removeWhere(
-        (item) => item.kind == 'app' && item.packageName == app.packageName,
-      );
-    } else {
-      selectedAppPackages.add(app.packageName);
-      stagedItems.add(app.toShareItem());
-    }
-  }
-
-  Future<void> pickFiles({
-    String mimeType = '*/*',
-    List<String>? extraMimeTypes,
-  }) async {
-    try {
-      final picked = await _bridge.pickFiles(
-        mimeType: mimeType,
-        multiple: true,
-        extraMimeTypes: extraMimeTypes,
-      );
-      if (picked.isNotEmpty) {
-        addStagedItems(picked);
-        _showNotice('Added ${picked.length} file(s) to queue');
-      }
-    } catch (e) {
-      _showNotice('File picker failed: $e', isError: true);
-    }
-  }
-
   void addStagedItems(List<ShareItem> items) {
     for (final item in items) {
       if (!stagedItems
           .any((e) => e.uriOrPath == item.uriOrPath && e.name == item.name)) {
         stagedItems.add(item);
-        if (item.kind == 'app' && item.packageName != null) {
-          selectedAppPackages.add(item.packageName!);
-        }
       }
     }
-  }
-
-  void removeStagedItem(String id) {
-    final idx = stagedItems.indexWhere((item) => item.id == id);
-    if (idx >= 0) {
-      final removed = stagedItems.removeAt(idx);
-      if (removed.kind == 'app' && removed.packageName != null) {
-        selectedAppPackages.remove(removed.packageName);
-      }
-    }
-  }
-
-  void clearStagedItems() {
-    stagedItems.clear();
-    selectedAppPackages.clear();
   }
 
   Future<void> sendQueueToPeer(PeerDevice peer) async {
     if (stagedItems.isEmpty) {
-      _showNotice('Select at least one file or app first', isError: true);
       return;
     }
     if (!peer.canSendDirectly) {
-      _showNotice('Connect to ${peer.name} first so its IP is known', isError: true);
       return;
     }
     try {
@@ -949,9 +836,8 @@ class AppController extends GetxController {
         items: itemsToSend,
       );
       stagedItems.clear();
-      selectedAppPackages.clear();
-    } catch (e) {
-      _showNotice('Failed to start transfer: $e', isError: true);
+    } catch (_) {
+      // Errors surface via transfer progress status.
     }
   }
 
@@ -1034,33 +920,6 @@ class AppController extends GetxController {
 
   Future<void> cancelInternetNumericInvite() =>
       _internetService.cancelPendingInvite();
-
-  Future<String> createInternetInvite() async {
-    final info = deviceInfo.value;
-    final code = internetCode.value.isNotEmpty
-        ? internetCode.value
-        : (info?.internetCode ?? 'BEAM01');
-    return _internetService.createOfferInvite(
-      selfCode: code,
-      selfName: info?.name ?? 'BeamDrop',
-    );
-  }
-
-  Future<String> acceptInternetInvite(String inviteCode) async {
-    final info = deviceInfo.value;
-    final code = internetCode.value.isNotEmpty
-        ? internetCode.value
-        : (info?.internetCode ?? 'BEAM02');
-    return _internetService.acceptOfferInvite(
-      inviteCode: inviteCode,
-      selfCode: code,
-      selfName: info?.name ?? 'BeamDrop',
-    );
-  }
-
-  Future<void> completeInternetAnswer(String answerCode) async {
-    await _internetService.completeOfferWithAnswer(answerCode);
-  }
 
   void _hydrateStoredChats(Map<dynamic, dynamic>? snapshot) {
     if (snapshot == null) return;
@@ -1318,7 +1177,6 @@ class AppController extends GetxController {
         }
 
         if (localOk && candidateLocalIp != null) {
-          final switchedFromInternet = entry.activeRoute != 'local';
           final updated = entry.copyWith(
             localIp: candidateLocalIp,
             localPort: candidateLocalPort,
@@ -1342,9 +1200,6 @@ class AppController extends GetxController {
             ),
           );
           unawaited(_flushQueuedLocalChats(entry.key));
-          if (switchedFromInternet) {
-            _showNotice('Switched ${updated.name} to Local Wi-Fi');
-          }
           continue;
         }
 
@@ -1367,7 +1222,6 @@ class AppController extends GetxController {
             pairedPeers[entry.key] = entry.copyWith(activeRoute: 'internet');
             pairedPeers.refresh();
             _persistPairedPeers();
-            _showNotice('Switched ${entry.name} to Internet');
           }
 
           if (_internetService.isPeerSessionOpen(rtcIp)) {
@@ -1396,10 +1250,86 @@ class AppController extends GetxController {
       }
     } finally {
       _evaluatingRoutes = false;
+      _syncBackgroundNotification();
       if (_pendingRouteReeval) {
         _pendingRouteReeval = false;
         unawaited(_reevaluateAllRoutes());
       }
+    }
+  }
+
+  void _syncBackgroundNotification() {
+    if (!backgroundEnabled.value) return;
+    final port = deviceInfo.value?.port ?? 45454;
+    final net = networkState.value;
+
+    var localConnected = 0;
+    var internetConnected = 0;
+    var reconnecting = 0;
+    for (final entry in pairedPeers.values) {
+      if (_hiddenPeerIps.contains(entry.key)) continue;
+      final st = peerStatusByKey[entry.key];
+      if (st == 'connected') {
+        if (entry.activeRoute == 'local') {
+          localConnected++;
+        } else {
+          internetConnected++;
+        }
+      } else if (st == 'connecting' ||
+          st == 'reconnecting' ||
+          st == 'waiting_network') {
+        reconnecting++;
+      }
+    }
+
+    final totalConnected = localConnected + internetConnected;
+    final String text;
+    if (totalConnected > 0) {
+      final routes = <String>[
+        if (localConnected > 0) 'Local',
+        if (internetConnected > 0) 'Internet',
+      ].join(' + ');
+      text = 'Connected: $totalConnected peer(s) ($routes)';
+    } else if (net.isOffline) {
+      text = 'Waiting for network · Local :$port';
+    } else if (reconnecting > 0) {
+      text = 'Reconnecting in background · Local :$port';
+    } else if (net.hasInternet && internetPeeringStatus.value.isNotEmpty) {
+      text = 'Ready · Local :$port · Internet on';
+    } else {
+      text = 'Listening · Local :$port';
+    }
+
+    final keepAlive = totalConnected > 0 ||
+        reconnecting > 0 ||
+        internetPeeringStatus.value.isNotEmpty;
+    unawaited(_bridge.updateBackgroundStatus(text, keepAlive: keepAlive));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(() async {
+        final net = await _bridge.getNetworkState();
+        networkState.value = net;
+        _lastHadInternet = net.hasInternet;
+        _lastNetworkSig = net.signature;
+        if (net.hasInternet) {
+          _internetService.onNetworkRestored();
+          if ((deviceInfo.value?.internetCode ?? '').isNotEmpty) {
+            unawaited(ensureDefaultInternetPeering());
+          }
+        }
+        if (pairedPeers.isNotEmpty) {
+          unawaited(_reevaluateAllRoutes());
+        }
+        _syncBackgroundNotification();
+      }());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      // Never tear down Local TCP or WebRTC when backgrounded; refresh the
+      // foreground notification and keep the Wi-Fi lock active while paired.
+      _syncBackgroundNotification();
     }
   }
 
@@ -1489,10 +1419,7 @@ class AppController extends GetxController {
       await _internetService.sendItems(active, items);
       return;
     }
-    if (!active.canSendDirectly) {
-      _showNotice('Connect to ${active.name} first so its IP is known', isError: true);
-      return;
-    }
+    if (!active.canSendDirectly) return;
     try {
       final batchId = await _bridge.sendItems(
         targetIp: active.ip,
@@ -1503,8 +1430,8 @@ class AppController extends GetxController {
       if (batchId.isNotEmpty) {
         _sentItemsByBatch[batchId] = (peer: active, items: List.from(items));
       }
-    } catch (e) {
-      _showNotice('Failed to start transfer: $e', isError: true);
+    } catch (_) {
+      // Errors surface via transfer progress status.
     }
   }
 
@@ -1522,8 +1449,8 @@ class AppController extends GetxController {
       if (picked.isNotEmpty) {
         await sendFilesDirectlyToPeer(peer, picked);
       }
-    } catch (e) {
-      _showNotice('File picker failed: $e', isError: true);
+    } catch (_) {
+      // Ignore picker errors.
     }
   }
 
@@ -1632,24 +1559,32 @@ class AppController extends GetxController {
 
   Future<void> openHistoryRecord(TransferRecord record) async {
     final path = record.savedPath;
-    if (path == null || path.isEmpty) {
-      _showNotice('File path is no longer available', isError: true);
-      return;
-    }
-    final res = await _bridge.openFile(path: path, mimeType: record.mimeType);
-    if (!res.ok) {
-      _showNotice(res.error ?? 'Could not open file', isError: true);
-    }
-  }
-
-  Future<void> clearHistory() async {
-    await _bridge.clearHistory();
-    history.clear();
-    _showNotice('Transfer history cleared');
+    if (path == null || path.isEmpty) return;
+    await _bridge.openFile(path: path, mimeType: record.mimeType);
   }
 
   List<ChatMessage> messagesForPeer(String peerIp) =>
       chatMessagesByPeer[peerIp] ?? const [];
+
+  List<TransferRecord> recordsForPeer(String peerIp) {
+    final canonical = canonicalPeerKeyFor(peerIp);
+    final paired = pairedPeers[canonical];
+    bool matchesPeer(String rawIp) {
+      if (rawIp == peerIp || rawIp == canonical) return true;
+      if (paired != null) {
+        if (paired.localIp != null && rawIp == paired.localIp) return true;
+        if (paired.hasInternetEndpoint &&
+            rawIp == InternetP2PService.peerIpForCode(paired.internetCode!)) {
+          return true;
+        }
+      }
+      return canonicalPeerKeyFor(rawIp) == canonical;
+    }
+
+    final list = history.where((r) => matchesPeer(r.peerIp)).toList();
+    list.sort((a, b) => b.timestampMs.compareTo(a.timestampMs));
+    return list;
+  }
 
   List<ChatTimelineItem> timelineForPeer(String peerIp) {
     final canonical = canonicalPeerKeyFor(peerIp);
@@ -2143,13 +2078,11 @@ class AppController extends GetxController {
   Future<void> deleteTransferRecord(String recordId) async {
     history.removeWhere((r) => r.id == recordId);
     await _bridge.deleteHistoryRecord(recordId);
-    _showNotice('File removed from chat');
   }
 
   Future<void> deleteTransfersForPeer(String peerIp) async {
     history.removeWhere((r) => r.peerIp == peerIp);
     await _bridge.deleteHistoryForPeer(peerIp);
-    _showNotice('Shared files deleted');
   }
 
   Future<void> removeConnection(PeerDevice peer) async {
@@ -2189,7 +2122,6 @@ class AppController extends GetxController {
     } else if (peer.transport == 'wifi_direct' && peer.status == 'connected') {
       await disconnectWifiDirect();
     }
-    _showNotice('Removed connection to ${peer.name}');
   }
 
   GroupChat createGroupChat({
@@ -2239,7 +2171,6 @@ class AppController extends GetxController {
     groupsById.refresh();
     clearChat(key);
     unawaited(_bridge.deleteChatGroup(groupId));
-    _showNotice('Group deleted');
   }
 
   Future<void> sendGroupMessage(GroupChat group, String rawText) async {
@@ -2313,9 +2244,6 @@ class AppController extends GetxController {
         error: anyDelivered ? null : (lastError ?? 'No group members reachable'),
       ),
     );
-    if (!anyDelivered) {
-      _showNotice(lastError ?? 'No group members reachable', isError: true);
-    }
   }
 
   Future<void> pickAndSendFilesToGroup(
@@ -2332,8 +2260,8 @@ class AppController extends GetxController {
       if (picked.isNotEmpty) {
         await sendFilesToGroup(group, picked);
       }
-    } catch (e) {
-      _showNotice('File picker failed: $e', isError: true);
+    } catch (_) {
+      // Ignore picker errors.
     }
   }
 
@@ -2349,13 +2277,7 @@ class AppController extends GetxController {
   Future<void> sendChatMessage(PeerDevice peer, String rawText) async {
     final text = rawText.trim();
     if (text.isEmpty) return;
-    if (!peer.canSendDirectly) {
-      _showNotice(
-        'Connect to ${peer.name} first so its IP is known',
-        isError: true,
-      );
-      return;
-    }
+    if (!peer.canSendDirectly) return;
 
     _rememberChatPeer(peer.ip, peer.name, peer.port);
     final id = 'msg_${DateTime.now().microsecondsSinceEpoch}_${++_chatCounter}';
@@ -2428,7 +2350,6 @@ class AppController extends GetxController {
             error: res.error ?? 'Failed to send message',
           ),
         );
-        _showNotice(res.error ?? 'Could not deliver message', isError: true);
       }
     } catch (e) {
       if (pairedPeers.containsKey(canonicalPeerKeyFor(targetKey))) {
@@ -2444,7 +2365,6 @@ class AppController extends GetxController {
           targetKey,
           msg.copyWith(status: 'failed', error: '$e'),
         );
-        _showNotice('Chat error: $e', isError: true);
       }
     }
   }
@@ -2477,12 +2397,9 @@ class AppController extends GetxController {
     );
   }
 
-  void _showNotice(String message, {bool isError = false}) {
-    // Snackbars intentionally disabled.
-  }
-
   @override
   void onClose() {
+    WidgetsBinding.instance.removeObserver(this);
     _routeMonitorTimer?.cancel();
     _routeMonitorTimer = null;
     for (final timer in _typingResetTimers.values) {

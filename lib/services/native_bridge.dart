@@ -36,14 +36,6 @@ class NativeBridge {
     return DeviceInfo.fromMap(map ?? const {});
   }
 
-  Future<DeviceInfo> setDeviceName(String name) async {
-    final map = await _method.invokeMapMethod<dynamic, dynamic>(
-      'setDeviceName',
-      {'name': name},
-    );
-    return DeviceInfo.fromMap(map ?? const {});
-  }
-
   Future<DeviceInfo> updateProfile({
     required String name,
     required String bio,
@@ -361,9 +353,25 @@ class NativeBridge {
     } catch (_) {}
   }
 
-  Future<bool> setAutoAccept(bool enabled) async {
-    return (await _method.invokeMethod<bool>('setAutoAccept', {'enabled': enabled})) ??
-        enabled;
+  Future<String> setThemeMode(String mode) async {
+    try {
+      return (await _method.invokeMethod<String>('setThemeMode', {'mode': mode})) ??
+          mode;
+    } catch (_) {
+      return mode;
+    }
+  }
+
+  Future<bool> setIncludeSystemApps(bool include) async {
+    try {
+      return (await _method.invokeMethod<bool>(
+            'setIncludeSystemApps',
+            {'include': include},
+          )) ??
+          include;
+    } catch (_) {
+      return include;
+    }
   }
 
   Future<({bool enabled, bool running})> setBackgroundService(bool enabled) async {
@@ -379,6 +387,18 @@ class NativeBridge {
     } catch (_) {
       return (enabled: enabled, running: false);
     }
+  }
+
+  Future<void> updateBackgroundStatus(
+    String text, {
+    bool keepAlive = false,
+  }) async {
+    try {
+      await _method.invokeMethod('updateBackgroundStatus', {
+        'text': text,
+        'keepAlive': keepAlive,
+      });
+    } catch (_) {}
   }
 
   Future<List<TransferRecord>> getHistory() async {
@@ -499,10 +519,6 @@ class NativeBridge {
     } catch (_) {
       // Ignore on unsupported/mock channels
     }
-  }
-
-  Future<void> clearHistory() async {
-    await _method.invokeMethod('clearHistory');
   }
 
   Future<void> deleteHistoryRecord(String id) async {

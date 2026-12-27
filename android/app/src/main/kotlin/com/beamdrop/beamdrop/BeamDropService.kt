@@ -87,6 +87,9 @@ class BeamDropService : Service() {
 
         isRunning = true
         runtime.ensureServerStarted()
+        // Keep the shared FlutterEngine alive in the foreground service so
+        // WebRTC stays connected even when MainActivity is closed or swiped away.
+        runtime.engineHost.ensureEngine(applicationContext)
         runtime.dispatchEvent(
             "backgroundServiceState",
             mapOf("running" to true, "enabled" to runtime.isBackgroundEnabled())

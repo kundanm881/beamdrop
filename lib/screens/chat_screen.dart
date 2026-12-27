@@ -185,16 +185,6 @@ class _ChatScreenState extends State<ChatScreen> {
             onPressed: () => _showSharedFilesSheet(context),
             icon: const Icon(Icons.folder_outlined),
           ),
-          Obx(() {
-            final hasMessages =
-                _controller.messagesForPeer(peer.ip).isNotEmpty;
-            if (!hasMessages) return const SizedBox.shrink();
-            return IconButton(
-              tooltip: 'Clear chat',
-              onPressed: () => _controller.clearChat(peer.ip),
-              icon: const Icon(Icons.delete_outline_rounded),
-            );
-          }),
         ],
       ),
       body: Column(
@@ -1292,109 +1282,179 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _showSharedFilesSheet(BuildContext context) async {
     final peer = widget.peer;
     final scheme = Theme.of(context).colorScheme;
+    var filter = 'all'; // 'all', 'sent', 'received'
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
       builder: (ctx) {
-        return SafeArea(
-          top: false,
-          child: Obx(() {
-            final records = _controller.history
-                .where((r) => r.peerIp == peer.ip)
-                .toList();
-            return ConstrainedBox(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(ctx).size.height * 0.65,
-              ),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'Shared with ${peer.name}',
-                      style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return SafeArea(
+              top: false,
+              child: Obx(() {
+                final allRecords = _controller.recordsForPeer(peer.ip);
+                final sentCount =
+                    allRecords.where((r) => r.direction == 'sent').length;
+                final receivedCount = allRecords.length - sentCount;
+                final records = switch (filter) {
+                  'sent' => allRecords
+                      .where((r) => r.direction == 'sent')
+                      .toList(),
+                  'received' => allRecords
+                      .where((r) => r.direction != 'sent')
+                      .toList(),
+                  _ => allRecords,
+                };
+                return ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.of(ctx).size.height * 0.72,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          'Shared with ${peer.name}',
+                          style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                        ),
+                        const SizedBox(height: 10),
+                        SegmentedButton<String>(
+                          showSelectedIcon: false,
+                          segments: [
+                            ButtonSegment(
+                              value: 'all',
+                              label: Text('All (${allRecords.length})'),
+                            ),
+                            ButtonSegment(
+                              value: 'sent',
+                              label: Text('Sent ($sentCount)'),
+                            ),
+                            ButtonSegment(
+                              value: 'received',
+                              label: Text('Received ($receivedCount)'),
+                            ),
+                          ],
+                          selected: {filter},
+                          onSelectionChanged: (sel) =>
+                              setSheetState(() => filter = sel.first),
+                        ),
+                        const SizedBox(height: 12),
+                        if (records.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 28),
+                            child: Text(
+                              allRecords.isEmpty
+                                  ? 'No files shared with ${peer.name} yet. Tap the attach icon to send files or apps.'
+                                  : (filter == 'sent'
+                                      ? 'No sent files yet.'
+                                      : 'No received files yet.'),
+                              textAlign: TextAlign.center,
+                              style: Theme.of(ctx)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          )
+                        else
+                          Flexible(
+                            child: ListView.separated(
+                              shrinkWrap: true,
+                              itemCount: records.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 6),
+                              itemBuilder: (_, i) {
+                                final r = records[i];
+                                final isSent = r.direction == 'sent';
+                                final accent = accentForItem(
+                                  r.kind,
+                                  r.mimeType,
+                                  r.itemName,
+                                  scheme,
+                                );
+                                final apk = isInstallableApk(
+                                  r.kind,
+                                  r.mimeType,
+                                  r.itemName,
+                                );
+                                return ListTile(
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  tileColor: scheme.surfaceContainerLow,
+                                  leading: CircleAvatar(
+                                    backgroundColor:
+                                        accent.withValues(alpha: 0.15),
+                                    child: Icon(
+                                      iconForItem(
+                                        r.kind,
+                                        r.mimeType,
+                                        r.itemName,
+                                      ),
+                                      color: accent,
+                                      size: 20,
+                                    ),
+                                  ),
+                                  title: Text(
+                                    r.itemName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  subtitle: Row(
+                                    children: [
+                                      Icon(
+                                        isSent
+                                            ? Icons.call_made_rounded
+                                            : Icons.call_received_rounded,
+                                        size: 13,
+                                        color: isSent
+                                            ? scheme.primary
+                                            : const Color(0xFF16A34A),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Expanded(
+                                        child: Text(
+                                          '${isSent ? 'Sent' : 'Received'} · '
+                                          '${formatBytes(r.size)} · '
+                                          '${formatTimestamp(r.timestampMs)}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  trailing: r.savedPath != null
+                                      ? TextButton(
+                                          onPressed: () {
+                                            Navigator.of(ctx).pop();
+                                            unawaited(
+                                              _controller.openHistoryRecord(r),
+                                            );
+                                          },
+                                          child:
+                                              Text(apk ? 'Install' : 'Open'),
+                                        )
+                                      : null,
+                                );
+                              },
+                            ),
                           ),
+                      ],
                     ),
-                    const SizedBox(height: 10),
-                    if (records.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 28),
-                        child: Text(
-                          'No files shared with ${peer.name} yet. Tap the attach icon to send files or apps.',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
-                              ),
-                        ),
-                      )
-                    else
-                      Flexible(
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: records.length,
-                          separatorBuilder: (_, _) => const SizedBox(height: 6),
-                          itemBuilder: (_, i) {
-                            final r = records[i];
-                            final accent = accentForItem(
-                              r.kind,
-                              r.mimeType,
-                              r.itemName,
-                              scheme,
-                            );
-                            final apk = isInstallableApk(
-                              r.kind,
-                              r.mimeType,
-                              r.itemName,
-                            );
-                            return ListTile(
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              tileColor: scheme.surfaceContainerLow,
-                              leading: CircleAvatar(
-                                backgroundColor: accent.withValues(alpha: 0.15),
-                                child: Icon(
-                                  iconForItem(r.kind, r.mimeType, r.itemName),
-                                  color: accent,
-                                  size: 20,
-                                ),
-                              ),
-                              title: Text(
-                                r.itemName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              subtitle: Text(
-                                '${r.direction == 'sent' ? 'Sent' : 'Received'} · '
-                                '${formatBytes(r.size)} · ${formatTimestamp(r.timestampMs)}',
-                              ),
-                              trailing: r.savedPath != null
-                                  ? TextButton(
-                                      onPressed: () {
-                                        Navigator.of(ctx).pop();
-                                        unawaited(
-                                          _controller.openHistoryRecord(r),
-                                        );
-                                      },
-                                      child: Text(apk ? 'Install' : 'Open'),
-                                    )
-                                  : null,
-                            );
-                          },
-                        ),
-                      ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              }),
             );
-          }),
+          },
         );
       },
     );

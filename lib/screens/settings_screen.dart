@@ -50,16 +50,6 @@ class SettingsScreen extends GetView<AppController> {
             children: [
               Obx(
                 () => SwitchListTile(
-                  secondary: const Icon(Icons.download_done_rounded),
-                  title: const Text('Auto-accept incoming transfers'),
-                  subtitle: const Text('Skip prompt for all devices (connected peers auto-accept)'),
-                  value: controller.autoAccept.value,
-                  onChanged: controller.setAutoAccept,
-                ),
-              ),
-              const Divider(height: 1),
-              Obx(
-                () => SwitchListTile(
                   secondary: const Icon(Icons.sync_rounded),
                   title: const Text('Run in background'),
                   subtitle: Text(

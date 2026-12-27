@@ -51,7 +51,6 @@ class TransferEngine(
     var listeningPort: Int = BeamProtocol.DEFAULT_PORT
         private set
 
-    private var autoAccept: Boolean = prefs.getBoolean(BeamProtocol.KEY_AUTO_ACCEPT, false)
     @Volatile
     private var internetCode: String = prefs.getString(BeamProtocol.KEY_INTERNET_CODE, "") ?: ""
 
@@ -77,11 +76,6 @@ class TransferEngine(
         internetCode = code.trim()
     }
 
-    fun setAutoAccept(enabled: Boolean) {
-        autoAccept = enabled
-        prefs.edit().putBoolean(BeamProtocol.KEY_AUTO_ACCEPT, enabled).apply()
-    }
-
     fun hasHistoryWithIp(ip: String): Boolean {
         val normalized = BeamProtocol.normalizeIp(ip)
         if (normalized.isEmpty() || normalized == "0.0.0.0") return false
@@ -89,8 +83,6 @@ class TransferEngine(
             history.any { BeamProtocol.normalizeIp(it.peerIp) == normalized }
         }
     }
-
-    fun isAutoAccept(): Boolean = autoAccept
 
     fun startServer(): Int {
         if (isRunning.getAndSet(true)) return listeningPort
@@ -842,7 +834,7 @@ class TransferEngine(
             cancelFlags[batchId] = cancelFlag
             activeSockets[batchId] = client
 
-            val accepted = if (autoAccept || isPeerConnected(senderIp, senderId)) {
+            val accepted = if (isPeerConnected(senderIp, senderId)) {
                 true
             } else {
                 val approval = PendingApproval()
@@ -1276,12 +1268,6 @@ class TransferEngine(
 
     fun getHistoryList(): List<Map<String, Any?>> = synchronized(historyLock) {
         history.map { it.toMap() }
-    }
-
-    fun clearHistory() = synchronized(historyLock) {
-        history.clear()
-        prefs.edit().remove(BeamProtocol.KEY_HISTORY).apply()
-        emitEvent("historyUpdated", mapOf("history" to emptyList<Map<String, Any?>>()))
     }
 
     fun addExternalHistoryRecord(

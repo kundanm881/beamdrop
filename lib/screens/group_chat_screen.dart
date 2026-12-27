@@ -127,14 +127,6 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
             onPressed: () => _showMembersSheet(context),
             icon: const Icon(Icons.people_outline_rounded),
           ),
-          IconButton(
-            tooltip: 'Delete group',
-            onPressed: () {
-              _controller.deleteGroup(widget.group.id);
-              Navigator.of(context).pop();
-            },
-            icon: const Icon(Icons.delete_outline_rounded),
-          ),
         ],
       ),
       body: Column(

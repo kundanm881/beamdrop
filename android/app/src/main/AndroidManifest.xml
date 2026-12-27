@@ -97,6 +97,7 @@
             android:name=".BeamDropService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
         <!-- FileProvider for opening received files and installing received APKs -->
