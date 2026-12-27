@@ -8,6 +8,367 @@ import '../state/app_controller.dart';
 import '../utils/formatters.dart';
 import 'qr_scanner_screen.dart';
 
+Future<void> showInternetConnectDialog(
+  BuildContext context,
+  AppController controller,
+) async {
+  var mode = 'share'; // 'share' or 'enter'
+  var busy = false;
+  String? generatedCode = controller.currentPersistentInternetCode;
+  String? statusText;
+  String? errorText;
+  final codeInput = TextEditingController();
+  var sheetOpen = true;
+
+  await showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setSheetState) {
+        final scheme = Theme.of(ctx).colorScheme;
+        final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
+
+        void safeUpdate(VoidCallback fn) {
+          if (sheetOpen && ctx.mounted) {
+            setSheetState(fn);
+          }
+        }
+
+        return SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(20, 4, 20, bottomInset + 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.public_rounded, color: scheme.primary),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Connect over Internet',
+                      style: Theme.of(ctx).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Share or enter an 8-digit code. Chats and files go directly peer-to-peer over encrypted WebRTC.',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                ),
+                const SizedBox(height: 14),
+                SegmentedButton<String>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: 'share', label: Text('Share Code')),
+                    ButtonSegment(value: 'enter', label: Text('Enter Code')),
+                  ],
+                  selected: {mode},
+                  onSelectionChanged: (sel) {
+                    safeUpdate(() {
+                      mode = sel.first;
+                      errorText = null;
+                      statusText = null;
+                    });
+                  },
+                ),
+                const SizedBox(height: 18),
+                if (mode == 'share') ...[
+                  if (generatedCode == null)
+                    FilledButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () async {
+                              safeUpdate(() {
+                                busy = true;
+                                errorText = null;
+                                statusText = 'Generating code...';
+                              });
+                              try {
+                                final digits = await controller
+                                    .startInternetNumericInvite(
+                                  onStatus: (s) =>
+                                      safeUpdate(() => statusText = s),
+                                  onConnected: (peerName) {
+                                    controller.setTab(1);
+                                    if (sheetOpen && ctx.mounted) {
+                                      Navigator.of(ctx).pop();
+                                    }
+                                  },
+                                  onError: (err) => safeUpdate(() {
+                                    errorText = err;
+                                    statusText = null;
+                                    busy = false;
+                                  }),
+                                );
+                                safeUpdate(() {
+                                  generatedCode = digits;
+                                  busy = false;
+                                });
+                              } catch (e) {
+                                safeUpdate(() {
+                                  errorText = e
+                                      .toString()
+                                      .replaceFirst('Exception: ', '');
+                                  statusText = null;
+                                  busy = false;
+                                });
+                              }
+                            },
+                      icon: busy
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.dialpad_rounded),
+                      label: Text(
+                        busy ? 'Creating code...' : 'Generate 8-Digit Code',
+                      ),
+                    )
+                  else ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 18,
+                        horizontal: 16,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.primaryContainer.withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: scheme.primary.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Column(
+                        children: [
+                          Text(
+                            'Your Connection Code',
+                            style: Theme.of(ctx).textTheme.labelMedium?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                          const SizedBox(height: 8),
+                          SelectableText(
+                            formatNumericCode(generatedCode!),
+                            style: Theme.of(ctx)
+                                .textTheme
+                                .headlineMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 3,
+                                  color: scheme.primary,
+                                ),
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              OutlinedButton.icon(
+                                onPressed: () {
+                                  Clipboard.setData(
+                                    ClipboardData(
+                                      text: formatNumericCode(generatedCode!),
+                                    ),
+                                  );
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        'Copied ${formatNumericCode(generatedCode!)}',
+                                      ),
+                                    ),
+                                  );
+                                },
+                                icon: const Icon(Icons.copy_rounded, size: 18),
+                                label: const Text('Copy'),
+                              ),
+                              const SizedBox(width: 8),
+                              TextButton(
+                                onPressed: busy
+                                    ? null
+                                    : () async {
+                                        await controller
+                                            .cancelInternetNumericInvite();
+                                        final fresh = await controller
+                                            .regenerateInternetCode();
+                                        safeUpdate(() {
+                                          generatedCode = fresh;
+                                          statusText = null;
+                                          errorText = null;
+                                        });
+                                      },
+                                child: const Text('New Code'),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          FilledButton.tonalIcon(
+                            onPressed: busy
+                                ? null
+                                : () async {
+                                    safeUpdate(() {
+                                      busy = true;
+                                      errorText = null;
+                                      statusText = 'Publishing invite...';
+                                    });
+                                    try {
+                                      await controller
+                                          .startInternetNumericInvite(
+                                        onStatus: (s) =>
+                                            safeUpdate(() => statusText = s),
+                                        onConnected: (peerName) {
+                                          controller.setTab(1);
+                                          if (sheetOpen && ctx.mounted) {
+                                            Navigator.of(ctx).pop();
+                                          }
+                                        },
+                                        onError: (err) => safeUpdate(() {
+                                          errorText = err;
+                                          statusText = null;
+                                          busy = false;
+                                        }),
+                                      );
+                                      safeUpdate(() => busy = false);
+                                    } catch (e) {
+                                      safeUpdate(() {
+                                        errorText = e
+                                            .toString()
+                                            .replaceFirst('Exception: ', '');
+                                        statusText = null;
+                                        busy = false;
+                                      });
+                                    }
+                                  },
+                            icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                            label: const Text('Start Waiting for Peer'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (statusText != null) ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              statusText!,
+                              style: Theme.of(ctx)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ] else ...[
+                  TextField(
+                    controller: codeInput,
+                    keyboardType: TextInputType.number,
+                    maxLength: 12,
+                    textAlign: TextAlign.center,
+                    style: Theme.of(ctx).textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 2.5,
+                        ),
+                    decoration: InputDecoration(
+                      labelText: '7–10 digit code',
+                      hintText: '4829 1730',
+                      errorText: errorText,
+                      prefixIcon: const Icon(Icons.dialpad_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            final digits = normalizeNumericCode(codeInput.text);
+                            if (!isValidNumericConnectCode(digits)) {
+                              safeUpdate(
+                                () => errorText = 'Enter a 7 to 10 digit code',
+                              );
+                              return;
+                            }
+                            safeUpdate(() {
+                              busy = true;
+                              errorText = null;
+                              statusText = 'Connecting...';
+                            });
+                            try {
+                              await controller.joinInternetNumericCode(
+                                rawCode: digits,
+                                onStatus: (s) =>
+                                    safeUpdate(() => statusText = s),
+                              );
+                              controller.setTab(1);
+                              if (sheetOpen && ctx.mounted) {
+                                Navigator.of(ctx).pop();
+                              }
+                            } catch (e) {
+                              safeUpdate(() {
+                                errorText = e
+                                    .toString()
+                                    .replaceFirst('Exception: ', '');
+                                statusText = null;
+                                busy = false;
+                              });
+                            }
+                          },
+                    icon: busy
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.link_rounded),
+                    label: Text(busy ? 'Connecting...' : 'Connect'),
+                  ),
+                  if (statusText != null && busy) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      statusText!,
+                      textAlign: TextAlign.center,
+                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ],
+                if (errorText != null && mode == 'share') ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    errorText!,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: scheme.error, fontSize: 12),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+  sheetOpen = false;
+}
+
 Future<PeerDevice?> showManualConnectDialog(
   BuildContext context,
   AppController controller,

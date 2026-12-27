@@ -75,9 +75,43 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     var profileColor: Int = prefs.getInt(BeamProtocol.KEY_PROFILE_COLOR, 0xFF0E7490.toInt())
         private set
 
+    @Volatile
+    var internetCode: String = run {
+        val saved = prefs.getString(BeamProtocol.KEY_INTERNET_CODE, null)
+        if (saved != null && saved.length in 7..10 && saved.all { it.isDigit() }) {
+            saved
+        } else {
+            val generated = generateNumericInternetCode()
+            prefs.edit().putString(BeamProtocol.KEY_INTERNET_CODE, generated).apply()
+            generated
+        }
+    }
+        private set
+
+    private fun generateNumericInternetCode(): String {
+        val random = java.security.SecureRandom()
+        return (10_000_000 + random.nextInt(90_000_000)).toString()
+    }
+
+    fun regenerateInternetCode(): String {
+        val generated = generateNumericInternetCode()
+        internetCode = generated
+        prefs.edit().putString(BeamProtocol.KEY_INTERNET_CODE, generated).apply()
+        transferEngine.updateInternetCode(generated)
+        return generated
+    }
+
+    fun getPairedPeersJson(): String =
+        prefs.getString(BeamProtocol.KEY_PAIRED_PEERS, "[]") ?: "[]"
+
+    fun savePairedPeersJson(json: String) {
+        prefs.edit().putString(BeamProtocol.KEY_PAIRED_PEERS, json).apply()
+    }
+
     val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
     val mediaThumbnails: MediaThumbnailHelper = MediaThumbnailHelper(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
+    val networkMonitor: NetworkMonitor
     val discoveryManager: DeviceDiscoveryManager
     val transferEngine: TransferEngine
 
@@ -118,6 +152,10 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
             onTransferStateActive = ::setTransferLocksActive,
             isPeerConnected = ::isKnownConnectedPeer
         )
+        transferEngine.updateInternetCode(internetCode)
+        networkMonitor = NetworkMonitor(appContext) { state ->
+            dispatchEvent("networkState", state)
+        }
         ensureServerStarted()
     }
 
@@ -298,6 +336,7 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         setTransferLocksActive(false)
         uiEventListener = null
         serviceStateListener = null
+        networkMonitor.destroy()
         discoveryManager.destroy()
         transferEngine.destroy()
         backgroundExecutor.shutdownNow()

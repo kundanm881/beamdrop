@@ -427,7 +427,9 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                     child: Icon(Icons.smartphone_rounded, size: 18),
                   ),
                   title: Text(m.name),
-                  subtitle: Text('${m.ip}:${m.port}'),
+                  subtitle: Text(
+                    m.ip.startsWith('webrtc:') ? 'Internet' : 'Local',
+                  ),
                 ),
             ],
           ),

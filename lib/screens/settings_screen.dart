@@ -2,6 +2,7 @@ import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../state/app_controller.dart';
+import '../widgets/connect_sheet.dart';
 
 class SettingsScreen extends GetView<AppController> {
   const SettingsScreen({super.key});
@@ -78,6 +79,35 @@ class SettingsScreen extends GetView<AppController> {
               ),
             ],
           ),
+        ),
+        const SizedBox(height: 18),
+        _sectionTitle(context, 'Internet P2P (No Server)'),
+        Card(
+          elevation: 0,
+          color: scheme.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.4)),
+          ),
+          child: Obx(() {
+            final count = controller.internetPeers.length;
+            return ListTile(
+              leading: Icon(
+                Icons.public_rounded,
+                color: count > 0 ? const Color(0xFF16A34A) : null,
+              ),
+              title: const Text('Connect over Internet'),
+              subtitle: Text(
+                count > 0
+                    ? '$count peer(s) connected via WebRTC'
+                    : 'Pair with an 8-digit code — no server setup needed',
+              ),
+              trailing: FilledButton.tonal(
+                onPressed: () => showInternetConnectDialog(context, controller),
+                child: const Text('Connect'),
+              ),
+            );
+          }),
         ),
         const SizedBox(height: 18),
         _sectionTitle(context, 'Appearance'),

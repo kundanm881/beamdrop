@@ -152,6 +152,12 @@ class NearbyScreen extends GetView<AppController> {
                 icon: const Icon(Icons.add_link_rounded),
                 label: const Text('IP'),
               ),
+              const SizedBox(width: 6),
+              OutlinedButton.icon(
+                onPressed: () => showInternetConnectDialog(context, controller),
+                icon: const Icon(Icons.public_rounded),
+                label: const Text('Web'),
+              ),
             ],
           ),
 

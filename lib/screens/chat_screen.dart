@@ -122,17 +122,22 @@ class _ChatScreenState extends State<ChatScreen> {
         titleSpacing: 0,
         title: Row(
           children: [
-            CircleAvatar(
-              radius: 18,
-              backgroundColor: scheme.primaryContainer,
-              child: Icon(
-                peer.transport == 'wifi_direct'
-                    ? Icons.phonelink_ring_rounded
-                    : Icons.smartphone_rounded,
-                size: 18,
-                color: scheme.primary,
-              ),
-            ),
+            Obx(() {
+              final live = _controller.livePeerFor(peer);
+              return CircleAvatar(
+                radius: 18,
+                backgroundColor: scheme.primaryContainer,
+                child: Icon(
+                  live.transport == 'wifi_direct'
+                      ? Icons.phonelink_ring_rounded
+                      : (live.transport == 'internet'
+                          ? Icons.public_rounded
+                          : Icons.smartphone_rounded),
+                  size: 18,
+                  color: scheme.primary,
+                ),
+              );
+            }),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -149,19 +154,23 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                   Obx(() {
                     final typing = _controller.isPeerTyping(peer.ip);
+                    final live = _controller.livePeerFor(peer);
+                    final statusText = _controller.peerDisplayStatus(live);
+                    final isWaiting = live.status == 'waiting_network' ||
+                        live.status == 'reconnecting';
                     return Text(
-                      typing
-                          ? 'typing...'
-                          : (peer.canSendDirectly
-                              ? '${transportLabel(peer.transport)} · ${peer.ip}:${peer.port}'
-                              : transportLabel(peer.transport)),
+                      typing ? 'typing...' : statusText,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
                             color: typing
                                 ? scheme.primary
-                                : scheme.onSurfaceVariant,
-                            fontWeight: typing ? FontWeight.w700 : null,
+                                : (isWaiting
+                                    ? const Color(0xFFD97706)
+                                    : scheme.onSurfaceVariant),
+                            fontWeight: (typing || isWaiting)
+                                ? FontWeight.w700
+                                : null,
                           ),
                     );
                   }),
@@ -190,6 +199,42 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
+          Obx(() {
+            final net = _controller.networkState.value;
+            final msg = net.bannerMessage;
+            if (msg.isEmpty) return const SizedBox.shrink();
+            final bg =
+                net.isOffline ? scheme.errorContainer : const Color(0xFFFEF3C7);
+            final fg = net.isOffline
+                ? scheme.onErrorContainer
+                : const Color(0xFF92400E);
+            return Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              color: bg,
+              child: Row(
+                children: [
+                  Icon(
+                    net.isOffline
+                        ? Icons.wifi_off_rounded
+                        : Icons.cloud_off_rounded,
+                    size: 16,
+                    color: fg,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      msg,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: fg,
+                            fontWeight: FontWeight.w600,
+                          ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
           Expanded(
             child: Obx(() {
               final timeline = _controller.timelineForPeer(peer.ip);

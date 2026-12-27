@@ -52,6 +52,8 @@ class TransferEngine(
         private set
 
     private var autoAccept: Boolean = prefs.getBoolean(BeamProtocol.KEY_AUTO_ACCEPT, false)
+    @Volatile
+    private var internetCode: String = prefs.getString(BeamProtocol.KEY_INTERNET_CODE, "") ?: ""
 
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeSockets = ConcurrentHashMap<String, Socket>()
@@ -67,6 +69,10 @@ class TransferEngine(
 
     fun updateDeviceName(name: String) {
         deviceName = name.trim().ifBlank { "BeamDrop Device" }
+    }
+
+    fun updateInternetCode(code: String) {
+        internetCode = code.trim()
     }
 
     fun setAutoAccept(enabled: Boolean) {
@@ -586,6 +592,50 @@ class TransferEngine(
         ) { ok, _, _ -> onResult(ok) }
     }
 
+    fun sendPeerInfo(
+        targetIp: String,
+        targetPort: Int,
+        onResult: (Boolean, Map<String, Any?>?) -> Unit
+    ) {
+        val cleanIp = BeamProtocol.normalizeIp(targetIp)
+        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || targetPort !in 1..65535) {
+            onResult(false, null)
+            return
+        }
+        val payload = JSONObject().apply {
+            put("version", BeamProtocol.PROTOCOL_VERSION)
+            put("type", "peer_info")
+            put("senderId", deviceId)
+            put("senderName", deviceName)
+            put("senderPort", listeningPort)
+            put("internetCode", internetCode)
+            put("localIp", BeamProtocol.primaryIp())
+        }
+        sendChatFrame(
+            targetIp = cleanIp,
+            targetPort = targetPort,
+            payload = payload,
+            connectTimeoutMs = 2_000,
+            readTimeoutMs = 3_000
+        ) { ok, ack, _ ->
+            if (ok && ack != null) {
+                val remoteIp = BeamProtocol.normalizeIp(ack.optString("localIp", "")).ifEmpty { cleanIp }
+                onResult(
+                    true,
+                    mapOf(
+                        "deviceId" to ack.optString("senderId", ""),
+                        "name" to ack.optString("senderName", ""),
+                        "localIp" to remoteIp,
+                        "localPort" to ack.optInt("senderPort", targetPort),
+                        "internetCode" to ack.optString("internetCode", "")
+                    )
+                )
+            } else {
+                onResult(false, null)
+            }
+        }
+    }
+
     private fun sendChatFrame(
         targetIp: String,
         targetPort: Int,
@@ -660,6 +710,11 @@ class TransferEngine(
                 "chat_typing" -> {
                     isChatFrame = true
                     handleIncomingChatTyping(manifest, senderIp, out)
+                    return
+                }
+                "peer_info" -> {
+                    isChatFrame = true
+                    handleIncomingPeerInfo(manifest, senderIp, out)
                     return
                 }
             }
@@ -867,6 +922,37 @@ class TransferEngine(
                 onTransferStateActive(false)
             }
         }
+    }
+
+    private fun handleIncomingPeerInfo(
+        manifest: JSONObject,
+        senderIp: String,
+        out: DataOutputStream
+    ) {
+        val remoteDeviceId = manifest.optString("senderId", "").trim()
+        val remoteName = manifest.optString("senderName", "").trim().ifEmpty { senderIp }
+        val remotePort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
+        val remoteInternetCode = manifest.optString("internetCode", "").trim()
+        val reportedLocalIp = BeamProtocol.normalizeIp(manifest.optString("localIp", ""))
+            .ifEmpty { senderIp }
+        writeJsonFrame(out, JSONObject().apply {
+            put("ok", true)
+            put("senderId", deviceId)
+            put("senderName", deviceName)
+            put("senderPort", listeningPort)
+            put("internetCode", internetCode)
+            put("localIp", BeamProtocol.primaryIp())
+        })
+        onEvent(
+            "peerInfo",
+            mapOf(
+                "deviceId" to remoteDeviceId,
+                "name" to remoteName,
+                "localIp" to if (senderIp != "0.0.0.0") senderIp else reportedLocalIp,
+                "localPort" to remotePort,
+                "internetCode" to remoteInternetCode
+            )
+        )
     }
 
     private fun handleIncomingChatMessage(
@@ -1085,6 +1171,138 @@ class TransferEngine(
         history.clear()
         prefs.edit().remove(BeamProtocol.KEY_HISTORY).apply()
         emitEvent("historyUpdated", mapOf("history" to emptyList<Map<String, Any?>>()))
+    }
+
+    fun addExternalHistoryRecord(
+        batchId: String,
+        direction: String,
+        peerName: String,
+        peerIp: String,
+        itemName: String,
+        kind: String,
+        size: Long,
+        mimeType: String,
+        savedPath: String?,
+        status: String = "completed"
+    ) {
+        addHistory(
+            TransferRecord(
+                id = UUID.randomUUID().toString(),
+                batchId = batchId,
+                direction = direction,
+                peerName = peerName,
+                peerIp = peerIp,
+                itemName = itemName,
+                kind = kind,
+                size = size,
+                mimeType = mimeType,
+                savedPath = savedPath,
+                status = status,
+                sha256 = null,
+                verified = false,
+                timestampMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    fun createWebRtcIncomingFile(fileName: String, mimeType: String): Pair<String, String>? {
+        return try {
+            val safeName = BeamProtocol.sanitizeFileName(fileName)
+            val cacheDir = File(context.cacheDir, "webrtc_incoming").apply { mkdirs() }
+            val tempFile = uniqueFile(cacheDir, safeName)
+            tempFile.createNewFile()
+            tempFile.absolutePath to BeamProtocol.guessMimeType(safeName, mimeType)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun appendTempFileBytes(tempPath: String, bytes: ByteArray): Boolean {
+        return try {
+            FileOutputStream(File(tempPath), true).use { it.write(bytes) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun commitWebRtcIncomingFile(
+        tempPath: String,
+        fileName: String,
+        mimeType: String
+    ): String? {
+        val tempFile = File(tempPath)
+        if (!tempFile.exists()) return null
+        val target = createReceiveOutputTarget(fileName, mimeType)
+        return try {
+            FileInputStream(tempFile).use { input ->
+                BufferedOutputStream(target.outputStream, BeamProtocol.CHUNK_SIZE).use { out ->
+                    input.copyTo(out, BeamProtocol.CHUNK_SIZE)
+                    out.flush()
+                }
+            }
+            target.commit()
+            tempFile.delete()
+            target.referencePath
+        } catch (_: Exception) {
+            target.abort()
+            null
+        }
+    }
+
+    fun readShareItemChunk(
+        uriOrPath: String,
+        packageName: String?,
+        offset: Long,
+        length: Int
+    ): Map<String, Any?> {
+        return try {
+            val resolvedFile: File?
+            val stream: InputStream
+            if (!packageName.isNullOrBlank()) {
+                val prepared = appBrowser.prepareAppArchiveForSend(packageName)
+                resolvedFile = prepared.file
+                stream = FileInputStream(prepared.file)
+            } else {
+                val uri = Uri.parse(uriOrPath)
+                if (uri.scheme == "file" || uri.scheme == null) {
+                    val file = File(uri.path ?: uriOrPath)
+                    resolvedFile = file
+                    stream = FileInputStream(file)
+                } else {
+                    resolvedFile = null
+                    stream = context.contentResolver.openInputStream(uri)
+                        ?: return mapOf("ok" to false, "error" to "Cannot open file")
+                }
+            }
+
+            stream.use { input ->
+                if (offset > 0) {
+                    var skipped = 0L
+                    while (skipped < offset) {
+                        val s = input.skip(offset - skipped)
+                        if (s <= 0) {
+                            if (input.read() < 0) break
+                            skipped += 1
+                        } else {
+                            skipped += s
+                        }
+                    }
+                }
+                val buf = ByteArray(length.coerceIn(1024, 64 * 1024))
+                val read = input.read(buf)
+                val outBytes = if (read > 0) buf.copyOf(read) else ByteArray(0)
+                val totalSize = resolvedFile?.length() ?: -1L
+                mapOf(
+                    "ok" to true,
+                    "bytes" to outBytes,
+                    "eof" to (read <= 0),
+                    "totalSize" to totalSize
+                )
+            }
+        } catch (e: Exception) {
+            mapOf("ok" to false, "error" to (e.message ?: "Read failed"))
+        }
     }
 
     fun deleteHistoryRecord(id: String) {

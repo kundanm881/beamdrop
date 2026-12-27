@@ -31,6 +31,8 @@ object BeamProtocol {
     const val KEY_PROFILE_COLOR = "profile_color"
     const val KEY_AUTO_ACCEPT = "auto_accept"
     const val KEY_BACKGROUND_ENABLED = "background_enabled"
+    const val KEY_INTERNET_CODE = "internet_code"
+    const val KEY_PAIRED_PEERS = "paired_peers"
     const val KEY_HISTORY = "transfer_history"
     const val DOWNLOAD_SUBDIR = "BeamDrop"
     const val MAX_HISTORY_ITEMS = 200

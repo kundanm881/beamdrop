@@ -354,6 +354,118 @@ class NativeBridge {
         .toList();
   }
 
+  Future<String?> regenerateInternetCode() async {
+    try {
+      return await _method.invokeMethod<String>('regenerateInternetCode');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<({bool ok, Uint8List bytes, bool eof, int totalSize, String? error})>
+      readShareItemChunk({
+    required String uriOrPath,
+    String? packageName,
+    required int offset,
+    int length = 16384,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'readShareItemChunk',
+      {
+        'uriOrPath': uriOrPath,
+        'packageName': packageName,
+        'offset': offset,
+        'length': length,
+      },
+    );
+    return (
+      ok: (map?['ok'] as bool?) ?? false,
+      bytes: (map?['bytes'] as Uint8List?) ?? Uint8List(0),
+      eof: (map?['eof'] as bool?) ?? true,
+      totalSize: ((map?['totalSize'] as num?)?.toInt()) ?? -1,
+      error: map?['error'] as String?,
+    );
+  }
+
+  Future<String?> createWebRtcIncomingFile({
+    required String name,
+    required String mimeType,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'createWebRtcIncomingFile',
+      {'name': name, 'mimeType': mimeType},
+    );
+    if ((map?['ok'] as bool?) != true) return null;
+    return map?['tempPath'] as String?;
+  }
+
+  Future<bool> appendTempFileBytes({
+    required String tempPath,
+    required Uint8List bytes,
+  }) async {
+    return (await _method.invokeMethod<bool>(
+          'appendTempFileBytes',
+          {'tempPath': tempPath, 'bytes': bytes},
+        )) ??
+        false;
+  }
+
+  Future<String?> commitWebRtcIncomingFile({
+    required String tempPath,
+    required String name,
+    required String mimeType,
+    required String peerName,
+    required String peerIp,
+    required String kind,
+    required int size,
+    required String batchId,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'commitWebRtcIncomingFile',
+      {
+        'tempPath': tempPath,
+        'name': name,
+        'mimeType': mimeType,
+        'peerName': peerName,
+        'peerIp': peerIp,
+        'kind': kind,
+        'size': size,
+        'batchId': batchId,
+      },
+    );
+    return map?['savedPath'] as String?;
+  }
+
+  Future<void> recordExternalTransfer({
+    required String batchId,
+    required String direction,
+    required String peerName,
+    required String peerIp,
+    required String name,
+    required String kind,
+    required int size,
+    required String mimeType,
+    String? savedPath,
+    String status = 'completed',
+  }) async {
+    try {
+      await _method.invokeMethod('recordExternalTransfer', {
+        'batchId': batchId,
+        'direction': direction,
+        'peerName': peerName,
+        'peerIp': peerIp,
+        'name': name,
+        'kind': kind,
+        'size': size,
+        'mimeType': mimeType,
+        'savedPath': savedPath,
+        'status': status,
+      });
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
+  }
+
   Future<void> clearHistory() async {
     await _method.invokeMethod('clearHistory');
   }
@@ -396,5 +508,67 @@ class NativeBridge {
         .whereType<Map<dynamic, dynamic>>()
         .map(ShareItem.fromMap)
         .toList();
+  }
+
+  Future<NetworkState> getNetworkState() async {
+    try {
+      final map =
+          await _method.invokeMapMethod<dynamic, dynamic>('getNetworkState');
+      if (map != null) return NetworkState.fromMap(map);
+    } catch (_) {
+      // Fall back to default on unsupported/mock channels
+    }
+    return NetworkState.initial();
+  }
+
+  Future<bool> probeTcpPeer({
+    required String ip,
+    required int port,
+    int timeoutMs = 1000,
+  }) async {
+    try {
+      return (await _method.invokeMethod<bool>('probeTcpPeer', {
+            'ip': ip,
+            'port': port,
+            'timeoutMs': timeoutMs,
+          })) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<({bool ok, Map<dynamic, dynamic>? peer})> sendPeerInfo({
+    required String targetIp,
+    required int targetPort,
+  }) async {
+    try {
+      final map = await _method.invokeMapMethod<dynamic, dynamic>(
+        'sendPeerInfo',
+        {'targetIp': targetIp, 'targetPort': targetPort},
+      );
+      return (
+        ok: (map?['ok'] as bool?) ?? false,
+        peer: map?['peer'] as Map<dynamic, dynamic>?,
+      );
+    } catch (_) {
+      return (ok: false, peer: null);
+    }
+  }
+
+  Future<String> getPairedPeersJson() async {
+    try {
+      return (await _method.invokeMethod<String>('getPairedPeers')) ?? '[]';
+    } catch (_) {
+      return '[]';
+    }
+  }
+
+  Future<void> savePairedPeersJson(String json) async {
+    try {
+      await _method.invokeMethod('savePairedPeers', {'json': json});
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
   }
 }

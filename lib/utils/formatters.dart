@@ -103,9 +103,47 @@ String transportLabel(String transport) {
       return 'Wi-Fi Direct';
     case 'manual':
       return 'Manual IP';
+    case 'internet':
+      return 'Internet (WebRTC)';
     default:
       return 'Wi-Fi / LAN';
   }
+}
+
+String connectionTypeLabel(String transport) =>
+    transport == 'internet' ? 'Internet' : 'Local';
+
+String normalizePairCode(String raw) {
+  return raw.trim().toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+}
+
+bool isValidPairCode(String raw) {
+  final code = normalizePairCode(raw);
+  return code.length >= 4 && code.length <= 12;
+}
+
+String normalizeNumericCode(String raw) => raw.replaceAll(RegExp(r'\D'), '');
+
+bool isValidNumericConnectCode(String raw) {
+  final digits = normalizeNumericCode(raw);
+  return digits.length >= 7 && digits.length <= 10;
+}
+
+String formatNumericCode(String raw) {
+  final d = normalizeNumericCode(raw);
+  if (d.length <= 4) return d;
+  if (d.length <= 8) return '${d.substring(0, 4)} ${d.substring(4)}';
+  return '${d.substring(0, 4)} ${d.substring(4, 8)} ${d.substring(8)}';
+}
+
+bool isWebRtcInviteCode(String raw) {
+  final t = raw.trim();
+  return t.startsWith('BD2O:') || t.startsWith('BD1O:');
+}
+
+bool isWebRtcAnswerCode(String raw) {
+  final t = raw.trim();
+  return t.startsWith('BD2A:') || t.startsWith('BD1A:');
 }
 
 bool isValidIpv4(String input) {

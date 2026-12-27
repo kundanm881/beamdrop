@@ -356,6 +356,98 @@ class MainActivity : FlutterActivity() {
 
             "getHistory" -> result.success(transferEngine.getHistoryList())
 
+            "regenerateInternetCode" -> {
+                val updated = runtime.regenerateInternetCode()
+                result.success(updated)
+            }
+
+            "readShareItemChunk" -> {
+                val uriOrPath = call.argument<String>("uriOrPath") ?: ""
+                val pkg = call.argument<String>("packageName")
+                val offset = (call.argument<Number>("offset"))?.toLong() ?: 0L
+                val length = (call.argument<Number>("length"))?.toInt() ?: 16384
+                backgroundExecutor.execute {
+                    val res = transferEngine.readShareItemChunk(uriOrPath, pkg, offset, length)
+                    runOnUiThread { result.success(res) }
+                }
+            }
+
+            "createWebRtcIncomingFile" -> {
+                val name = call.argument<String>("name") ?: "file"
+                val mime = call.argument<String>("mimeType") ?: "application/octet-stream"
+                val res = transferEngine.createWebRtcIncomingFile(name, mime)
+                if (res != null) {
+                    result.success(mapOf("ok" to true, "tempPath" to res.first, "mimeType" to res.second))
+                } else {
+                    result.success(mapOf("ok" to false))
+                }
+            }
+
+            "appendTempFileBytes" -> {
+                val tempPath = call.argument<String>("tempPath") ?: ""
+                val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)
+                backgroundExecutor.execute {
+                    val ok = transferEngine.appendTempFileBytes(tempPath, bytes)
+                    runOnUiThread { result.success(ok) }
+                }
+            }
+
+            "commitWebRtcIncomingFile" -> {
+                val tempPath = call.argument<String>("tempPath") ?: ""
+                val name = call.argument<String>("name") ?: "file"
+                val mime = call.argument<String>("mimeType") ?: "application/octet-stream"
+                val peerName = call.argument<String>("peerName") ?: "Internet Peer"
+                val peerIp = call.argument<String>("peerIp") ?: ""
+                val kind = call.argument<String>("kind") ?: "file"
+                val size = (call.argument<Number>("size"))?.toLong() ?: 0L
+                val batchId = call.argument<String>("batchId") ?: UUID.randomUUID().toString()
+                backgroundExecutor.execute {
+                    val savedPath = transferEngine.commitWebRtcIncomingFile(tempPath, name, mime)
+                    if (savedPath != null) {
+                        transferEngine.addExternalHistoryRecord(
+                            batchId = batchId,
+                            direction = "received",
+                            peerName = peerName,
+                            peerIp = peerIp,
+                            itemName = name,
+                            kind = kind,
+                            size = size,
+                            mimeType = mime,
+                            savedPath = savedPath
+                        )
+                    }
+                    runOnUiThread {
+                        result.success(mapOf("ok" to (savedPath != null), "savedPath" to savedPath))
+                    }
+                }
+            }
+
+            "recordExternalTransfer" -> {
+                val batchId = call.argument<String>("batchId") ?: UUID.randomUUID().toString()
+                val direction = call.argument<String>("direction") ?: "sent"
+                val peerName = call.argument<String>("peerName") ?: "Internet Peer"
+                val peerIp = call.argument<String>("peerIp") ?: ""
+                val name = call.argument<String>("name") ?: "file"
+                val kind = call.argument<String>("kind") ?: "file"
+                val size = (call.argument<Number>("size"))?.toLong() ?: 0L
+                val mime = call.argument<String>("mimeType") ?: "application/octet-stream"
+                val savedPath = call.argument<String>("savedPath")
+                val status = call.argument<String>("status") ?: "completed"
+                transferEngine.addExternalHistoryRecord(
+                    batchId = batchId,
+                    direction = direction,
+                    peerName = peerName,
+                    peerIp = peerIp,
+                    itemName = name,
+                    kind = kind,
+                    size = size,
+                    mimeType = mime,
+                    savedPath = savedPath,
+                    status = status
+                )
+                result.success(true)
+            }
+
             "clearHistory" -> {
                 transferEngine.clearHistory()
                 result.success(true)
@@ -386,6 +478,42 @@ class MainActivity : FlutterActivity() {
                 result.success(items)
             }
 
+            "getNetworkState" -> {
+                backgroundExecutor.execute {
+                    val state = runtime.networkMonitor.currentState()
+                    runOnUiThread { result.success(state) }
+                }
+            }
+
+            "probeTcpPeer" -> {
+                val ip = call.argument<String>("ip") ?: ""
+                val port = call.argument<Int>("port") ?: BeamProtocol.DEFAULT_PORT
+                val timeoutMs = call.argument<Int>("timeoutMs") ?: 1000
+                runtime.networkMonitor.probeTcpPeer(ip, port, timeoutMs) { reachable ->
+                    runOnUiThread { result.success(reachable) }
+                }
+            }
+
+            "sendPeerInfo" -> {
+                val targetIp = call.argument<String>("targetIp") ?: ""
+                val targetPort = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                transferEngine.sendPeerInfo(targetIp, targetPort) { ok, info ->
+                    runOnUiThread {
+                        result.success(mapOf("ok" to ok, "peer" to info))
+                    }
+                }
+            }
+
+            "getPairedPeers" -> {
+                result.success(runtime.getPairedPeersJson())
+            }
+
+            "savePairedPeers" -> {
+                val json = call.argument<String>("json") ?: "[]"
+                runtime.savePairedPeersJson(json)
+                result.success(true)
+            }
+
             else -> result.notImplemented()
         }
     }
@@ -397,6 +525,7 @@ class MainActivity : FlutterActivity() {
             "profileBio" to runtime.profileBio,
             "profileAvatar" to runtime.profileAvatar,
             "profileColor" to runtime.profileColor,
+            "internetCode" to runtime.internetCode,
             "port" to transferEngine.listeningPort,
             "primaryIp" to BeamProtocol.primaryIp(),
             "addresses" to BeamProtocol.getLocalIpv4Addresses(),

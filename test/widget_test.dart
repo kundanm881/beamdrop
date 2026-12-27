@@ -1,5 +1,6 @@
 import 'package:beamdrop/main.dart';
 import 'package:beamdrop/models/models.dart';
+import 'package:beamdrop/services/internet_p2p_service.dart';
 import 'package:beamdrop/state/app_controller.dart';
 import 'package:beamdrop/utils/formatters.dart';
 import 'package:beamdrop/widgets/radar_widget.dart';
@@ -83,6 +84,104 @@ void main() {
       );
       expect(parseConnectionCode('192.168.1.42:99999'), isNull);
     });
+
+    test('serverless WebRTC compact BD2 codes round-trip cleanly', () {
+      expect(normalizePairCode(' ab-12 cd '), 'AB12CD');
+      expect(isValidPairCode('AB12CD'), isTrue);
+      expect(isValidPairCode('ab'), isFalse);
+      expect(transportLabel('internet'), 'Internet (WebRTC)');
+
+      const realisticSdp =
+          'v=0\r\n'
+          'o=- 4123456789012345 2 IN IP4 127.0.0.1\r\n'
+          's=-\r\n'
+          't=0 0\r\n'
+          'a=group:BUNDLE 0\r\n'
+          'a=extmap-allow-mixed\r\n'
+          'a=msid-semantic: WMS\r\n'
+          'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'
+          'c=IN IP4 0.0.0.0\r\n'
+          'a=ice-ufrag:Ab12\r\n'
+          'a=ice-pwd:0123456789abcdefghijklmn\r\n'
+          'a=ice-options:trickle\r\n'
+          'a=fingerprint:sha-256 01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF\r\n'
+          'a=setup:actpass\r\n'
+          'a=mid:0\r\n'
+          'a=sctp-port:5000\r\n'
+          'a=max-message-size:262144\r\n'
+          'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host\r\n'
+          'a=candidate:2 1 udp 1686052607 203.0.113.5 54321 typ srflx raddr 192.168.1.42 rport 54321\r\n';
+
+      const offer = WebRtcSignalPacket(
+        kind: 'offer',
+        code: 'AB12CD',
+        name: 'Pixel 9',
+        sdp: realisticSdp,
+        type: 'offer',
+      );
+      final encodedOffer = offer.encode();
+      expect(encodedOffer.startsWith('BD2O:'), isTrue);
+      expect(encodedOffer.length, lessThan(160));
+      expect(isWebRtcInviteCode(encodedOffer), isTrue);
+
+      final decodedOffer = WebRtcSignalPacket.decode(encodedOffer);
+      expect(decodedOffer, isNotNull);
+      expect(decodedOffer!.kind, 'offer');
+      expect(decodedOffer.code, 'AB12CD');
+      expect(decodedOffer.name, 'Pixel 9');
+      expect(decodedOffer.sdp, contains('a=ice-ufrag:Ab12'));
+      expect(decodedOffer.sdp, contains('a=ice-pwd:0123456789abcdefghijklmn'));
+      expect(decodedOffer.sdp, contains('203.0.113.5 54321 typ srflx'));
+      expect(decodedOffer.sdp, contains('192.168.1.42 54321 typ host'));
+
+      const answer = WebRtcSignalPacket(
+        kind: 'answer',
+        code: 'XY98ZW',
+        name: 'Galaxy',
+        sdp: realisticSdp,
+        type: 'answer',
+      );
+      final encodedAnswer = answer.encode();
+      expect(encodedAnswer.startsWith('BD2A:'), isTrue);
+      expect(encodedAnswer.length, lessThan(160));
+      expect(isWebRtcAnswerCode(encodedAnswer), isTrue);
+
+      final decodedAnswer = WebRtcSignalPacket.decode(encodedAnswer);
+      expect(decodedAnswer, isNotNull);
+      expect(decodedAnswer!.kind, 'answer');
+      expect(decodedAnswer.code, 'XY98ZW');
+      expect(decodedAnswer.sdp, contains('a=setup:active'));
+
+      expect(WebRtcSignalPacket.decode('invalid'), isNull);
+    });
+
+    test('numeric 7-10 digit connect codes and hashed topics work', () {
+      expect(normalizeNumericCode('4829 1730'), '48291730');
+      expect(isValidNumericConnectCode('1234567'), isTrue);
+      expect(isValidNumericConnectCode('4829 1730'), isTrue);
+      expect(isValidNumericConnectCode('1234567890'), isTrue);
+      expect(isValidNumericConnectCode('123456'), isFalse);
+      expect(isValidNumericConnectCode('12345678901'), isFalse);
+      expect(formatNumericCode('48291730'), '4829 1730');
+
+      final generated = InternetP2PService.generateNumericCode();
+      expect(generated.length, 8);
+      expect(isValidNumericConnectCode(generated), isTrue);
+
+      final offerTopic = InternetP2PService.topicForCode('4829 1730', 'offer');
+      final answerTopic = InternetP2PService.topicForCode('48291730', 'answer');
+      expect(offerTopic, startsWith('bd-'));
+      expect(answerTopic, startsWith('bd-'));
+      expect(offerTopic, isNot(equals(answerTopic)));
+      expect(
+        offerTopic,
+        equals(InternetP2PService.topicForCode('48291730', 'offer')),
+      );
+      expect(InternetP2PService.reconnectBackoffSeconds(0), 4);
+      expect(InternetP2PService.reconnectBackoffSeconds(1), 8);
+      expect(InternetP2PService.reconnectBackoffSeconds(2), 15);
+      expect(InternetP2PService.reconnectBackoffSeconds(5), 30);
+    });
   });
 
   group('Models serialization', () {
@@ -146,6 +245,70 @@ void main() {
       expect(sent.status, 'sent');
       expect(sent.text, 'Hello!');
     });
+
+    test('NetworkState and PairedPeer serialize cleanly', () {
+      final offline = NetworkState.fromMap({
+        'hasNetwork': false,
+        'hasInternet': false,
+        'hasWifi': false,
+        'hasCellular': false,
+        'validated': false,
+        'localIp': '0.0.0.0',
+        'transport': 'none',
+        'signature': 'none|0.0.0.0|false|false',
+      });
+      expect(offline.isOffline, isTrue);
+      expect(offline.bannerMessage, contains('No network'));
+
+      final localOnly = NetworkState.fromMap({
+        'hasNetwork': true,
+        'hasInternet': false,
+        'hasWifi': true,
+        'hasCellular': false,
+        'validated': false,
+        'localIp': '192.168.1.10',
+        'transport': 'wifi',
+        'signature': 'wifi|192.168.1.10|false|false',
+      });
+      expect(localOnly.isLocalOnly, isTrue);
+      expect(localOnly.bannerMessage, contains('Local Wi-Fi'));
+
+      final paired = PairedPeer.fromMap({
+        'key': 'webrtc:12345678',
+        'name': 'Pixel',
+        'deviceId': 'dev-1',
+        'localIp': '192.168.1.25',
+        'localPort': 45454,
+        'internetCode': '12345678',
+        'activeRoute': 'local',
+        'isHost': true,
+        'lastSeenMs': 1000,
+      });
+      expect(paired.hasLocalEndpoint, isTrue);
+      expect(paired.hasInternetEndpoint, isTrue);
+      expect(paired.toMap()['activeRoute'], 'local');
+    });
+
+    test('WebRtcSignalPacket exact format preserves local endpoint metadata', () {
+      const offer = WebRtcSignalPacket(
+        kind: 'offer',
+        code: '12345678',
+        name: 'Host Phone',
+        sdp: 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n',
+        type: 'offer',
+        deviceId: 'host-uuid-1',
+        localIp: '192.168.1.44',
+        localPort: 45454,
+        internetCode: '12345678',
+      );
+      final encoded = offer.encodeExact();
+      final decoded = WebRtcSignalPacket.decode(encoded);
+      expect(decoded, isNotNull);
+      expect(decoded!.deviceId, 'host-uuid-1');
+      expect(decoded.localIp, '192.168.1.44');
+      expect(decoded.localPort, 45454);
+      expect(decoded.internetCode, '12345678');
+    });
   });
 
   group('BeamDropApp widget smoke test', () {
@@ -200,6 +363,23 @@ void main() {
               'connected': false,
               'isGroupOwner': false,
             };
+          case 'getNetworkState':
+            return {
+              'hasNetwork': true,
+              'hasInternet': true,
+              'hasWifi': true,
+              'hasCellular': false,
+              'validated': true,
+              'localIp': '192.168.1.20',
+              'transport': 'wifi',
+              'signature': 'wifi|192.168.1.20|true|true',
+            };
+          case 'getPairedPeers':
+            return '[]';
+          case 'probeTcpPeer':
+            return false;
+          case 'sendPeerInfo':
+            return {'ok': false, 'peer': null};
           default:
             return true;
         }
@@ -241,6 +421,9 @@ void main() {
       await tester.pump();
       expect(find.text('Device & Receiving'), findsOneWidget);
       expect(find.text('Run in background'), findsOneWidget);
+      expect(find.text('Internet P2P (No Server)'), findsOneWidget);
+      expect(find.text('Connect over Internet'), findsOneWidget);
+      expect(find.text('Signaling Server URL'), findsNothing);
       expect(find.text('Edit'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Kotlin Connection Engine'),
@@ -344,6 +527,23 @@ void main() {
               'connected': false,
               'isGroupOwner': false,
             };
+          case 'getNetworkState':
+            return {
+              'hasNetwork': true,
+              'hasInternet': true,
+              'hasWifi': true,
+              'hasCellular': false,
+              'validated': true,
+              'localIp': '192.168.1.20',
+              'transport': 'wifi',
+              'signature': 'wifi|192.168.1.20|true|true',
+            };
+          case 'getPairedPeers':
+            return '[]';
+          case 'probeTcpPeer':
+            return false;
+          case 'sendPeerInfo':
+            return {'ok': false, 'peer': null};
           default:
             return true;
         }
@@ -431,6 +631,23 @@ void main() {
               'connected': false,
               'isGroupOwner': false,
             };
+          case 'getNetworkState':
+            return {
+              'hasNetwork': true,
+              'hasInternet': true,
+              'hasWifi': true,
+              'hasCellular': false,
+              'validated': true,
+              'localIp': '192.168.1.20',
+              'transport': 'wifi',
+              'signature': 'wifi|192.168.1.20|true|true',
+            };
+          case 'getPairedPeers':
+            return '[]';
+          case 'probeTcpPeer':
+            return false;
+          case 'sendPeerInfo':
+            return {'ok': false, 'peer': null};
           default:
             return true;
         }
@@ -655,6 +872,23 @@ void main() {
               'connected': false,
               'isGroupOwner': false,
             };
+          case 'getNetworkState':
+            return {
+              'hasNetwork': true,
+              'hasInternet': true,
+              'hasWifi': true,
+              'hasCellular': false,
+              'validated': true,
+              'localIp': '192.168.1.20',
+              'transport': 'wifi',
+              'signature': 'wifi|192.168.1.20|true|true',
+            };
+          case 'getPairedPeers':
+            return '[]';
+          case 'probeTcpPeer':
+            return false;
+          case 'sendPeerInfo':
+            return {'ok': false, 'peer': null};
           default:
             return true;
         }
@@ -802,6 +1036,23 @@ void main() {
               'connected': false,
               'isGroupOwner': false,
             };
+          case 'getNetworkState':
+            return {
+              'hasNetwork': true,
+              'hasInternet': true,
+              'hasWifi': true,
+              'hasCellular': false,
+              'validated': true,
+              'localIp': '192.168.1.20',
+              'transport': 'wifi',
+              'signature': 'wifi|192.168.1.20|true|true',
+            };
+          case 'getPairedPeers':
+            return '[]';
+          case 'probeTcpPeer':
+            return false;
+          case 'sendPeerInfo':
+            return {'ok': false, 'peer': null};
           default:
             return true;
         }
