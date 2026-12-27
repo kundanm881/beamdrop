@@ -484,6 +484,7 @@ class NearbyScreen extends GetView<AppController> {
       ),
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        onLongPress: () => _showPeerContextSheet(context, peer),
         leading: CircleAvatar(
           backgroundColor: badgeColor.withValues(alpha: 0.16),
           child: Icon(
@@ -561,6 +562,56 @@ class NearbyScreen extends GetView<AppController> {
                 ),
               );
             }),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showPeerContextSheet(
+    BuildContext context,
+    PeerDevice peer,
+  ) async {
+    final scheme = Theme.of(context).colorScheme;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.chat_bubble_outline_rounded),
+              title: const Text('Delete chat'),
+              subtitle: Text('Clear all messages with ${peer.name}'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                controller.clearChat(peer.ip);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_delete_outlined),
+              title: const Text('Delete shared files'),
+              subtitle: Text('Remove file history with ${peer.name}'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                controller.deleteTransfersForPeer(peer.ip);
+              },
+            ),
+            ListTile(
+              leading: Icon(Icons.link_off_rounded, color: scheme.error),
+              title: Text(
+                'Remove connection',
+                style: TextStyle(color: scheme.error),
+              ),
+              subtitle: Text('Disconnect and remove ${peer.name}'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                controller.removeConnection(peer);
+              },
+            ),
+            const SizedBox(height: 8),
           ],
         ),
       ),

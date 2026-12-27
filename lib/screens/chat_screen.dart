@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -420,6 +421,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   onTap: canOpen
                       ? () => unawaited(_controller.openHistoryRecord(record))
                       : null,
+                  onLongPress: () => _showTransferActions(context, record),
                   child: Padding(
                     padding: const EdgeInsets.all(10),
                     child: Row(
@@ -1009,6 +1011,90 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  Future<void> _showMessageActions(BuildContext context, ChatMessage msg) async {
+    final scheme = Theme.of(context).colorScheme;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.copy_rounded),
+              title: const Text('Copy text'),
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: msg.text));
+                Navigator.of(ctx).pop();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Message copied')),
+                );
+              },
+            ),
+            ListTile(
+              leading: Icon(Icons.delete_outline_rounded, color: scheme.error),
+              title: Text(
+                'Delete message',
+                style: TextStyle(color: scheme.error),
+              ),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                _controller.deleteMessage(widget.peer.ip, msg.id);
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showTransferActions(
+    BuildContext context,
+    TransferRecord record,
+  ) async {
+    final scheme = Theme.of(context).colorScheme;
+    final apk = isInstallableApk(record.kind, record.mimeType, record.itemName);
+    final canOpen = record.savedPath != null && record.savedPath!.isNotEmpty;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (canOpen)
+              ListTile(
+                leading: Icon(
+                  apk ? Icons.install_mobile_rounded : Icons.open_in_new_rounded,
+                ),
+                title: Text(apk ? 'Install APK' : 'Open file'),
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  unawaited(_controller.openHistoryRecord(record));
+                },
+              ),
+            ListTile(
+              leading: Icon(Icons.delete_outline_rounded, color: scheme.error),
+              title: Text(
+                'Delete from chat',
+                style: TextStyle(color: scheme.error),
+              ),
+              subtitle: Text(record.itemName, maxLines: 1),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                unawaited(_controller.deleteTransferRecord(record.id));
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildMessageBubble(
     BuildContext context,
     ChatMessage msg, {
@@ -1060,6 +1146,7 @@ class _ChatScreenState extends State<ChatScreen> {
           onTap: isFailed
               ? () => _controller.retryChatMessage(widget.peer, msg)
               : null,
+          onLongPress: () => _showMessageActions(context, msg),
           child: Container(
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.fromLTRB(14, 9, 14, 7),

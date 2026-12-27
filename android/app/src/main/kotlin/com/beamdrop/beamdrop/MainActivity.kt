@@ -266,8 +266,20 @@ class MainActivity : FlutterActivity() {
                 val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
                 val messageId = call.argument<String>("messageId") ?: UUID.randomUUID().toString()
                 val text = call.argument<String>("text") ?: ""
+                val groupId = call.argument<String>("groupId")
+                val groupName = call.argument<String>("groupName")
+                @Suppress("UNCHECKED_CAST")
+                val groupMembers = call.argument<List<Map<String, Any?>>>("groupMembers")
                 runtime.markChatPeerConnected(ip)
-                transferEngine.sendChatMessage(ip, port, messageId, text) { ok, status, err ->
+                transferEngine.sendChatMessage(
+                    ip,
+                    port,
+                    messageId,
+                    text,
+                    groupId,
+                    groupName,
+                    groupMembers
+                ) { ok, status, err ->
                     runOnUiThread {
                         result.success(mapOf("ok" to ok, "status" to status, "error" to err))
                     }
@@ -335,6 +347,18 @@ class MainActivity : FlutterActivity() {
 
             "clearHistory" -> {
                 transferEngine.clearHistory()
+                result.success(true)
+            }
+
+            "deleteHistoryRecord" -> {
+                val id = call.argument<String>("id") ?: ""
+                transferEngine.deleteHistoryRecord(id)
+                result.success(true)
+            }
+
+            "deleteHistoryForPeer" -> {
+                val peerIp = call.argument<String>("peerIp") ?: ""
+                transferEngine.deleteHistoryForPeer(peerIp)
                 result.success(true)
             }
 

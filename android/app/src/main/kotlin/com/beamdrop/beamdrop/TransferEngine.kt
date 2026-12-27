@@ -471,6 +471,9 @@ class TransferEngine(
         targetPort: Int,
         messageId: String,
         text: String,
+        groupId: String? = null,
+        groupName: String? = null,
+        groupMembers: List<Map<String, Any?>>? = null,
         onResult: (Boolean, String?, String?) -> Unit
     ) {
         val cleanIp = BeamProtocol.normalizeIp(targetIp)
@@ -492,6 +495,21 @@ class TransferEngine(
             put("senderPort", listeningPort)
             put("text", cleanText.take(4000))
             put("timestampMs", System.currentTimeMillis())
+            if (!groupId.isNullOrBlank()) {
+                put("groupId", groupId)
+                put("groupName", groupName ?: "Group Chat")
+                if (!groupMembers.isNullOrEmpty()) {
+                    val arr = JSONArray()
+                    groupMembers.forEach { m ->
+                        val obj = JSONObject()
+                        obj.put("ip", BeamProtocol.normalizeIp(m["ip"] as? String))
+                        obj.put("name", (m["name"] as? String) ?: "")
+                        obj.put("port", ((m["port"] as? Number)?.toInt()) ?: BeamProtocol.DEFAULT_PORT)
+                        arr.put(obj)
+                    }
+                    put("groupMembers", arr)
+                }
+            }
         }
         sendChatFrame(
             targetIp = cleanIp,
@@ -877,6 +895,26 @@ class TransferEngine(
             put("status", "received")
         })
 
+        val groupId = manifest.optString("groupId", "").trim().ifEmpty { null }
+        val groupName = manifest.optString("groupName", "").trim().ifEmpty { null }
+        val rawMembers = manifest.optJSONArray("groupMembers")
+        val groupMembers = if (rawMembers != null && rawMembers.length() > 0) {
+            val out = mutableListOf<Map<String, Any?>>()
+            for (i in 0 until rawMembers.length()) {
+                val obj = rawMembers.optJSONObject(i) ?: continue
+                val mip = BeamProtocol.normalizeIp(obj.optString("ip", ""))
+                if (mip.isEmpty()) continue
+                out.add(
+                    mapOf(
+                        "ip" to mip,
+                        "name" to obj.optString("name", mip),
+                        "port" to obj.optInt("port", BeamProtocol.DEFAULT_PORT)
+                    )
+                )
+            }
+            out
+        } else null
+
         emitEvent(
             "chatMessage",
             mapOf(
@@ -887,7 +925,10 @@ class TransferEngine(
                 "text" to text,
                 "direction" to "received",
                 "timestampMs" to timestampMs,
-                "status" to "received"
+                "status" to "received",
+                "groupId" to groupId,
+                "groupName" to groupName,
+                "groupMembers" to groupMembers
             )
         )
     }
@@ -1044,6 +1085,35 @@ class TransferEngine(
         history.clear()
         prefs.edit().remove(BeamProtocol.KEY_HISTORY).apply()
         emitEvent("historyUpdated", mapOf("history" to emptyList<Map<String, Any?>>()))
+    }
+
+    fun deleteHistoryRecord(id: String) {
+        if (id.isBlank()) return
+        val snapshot = synchronized(historyLock) {
+            val removed = history.removeAll { it.id == id }
+            if (!removed) return
+            prefs.edit()
+                .putString(BeamProtocol.KEY_HISTORY, TransferRecord.listToJsonString(history))
+                .apply()
+            history.map { it.toMap() }
+        }
+        emitEvent("historyUpdated", mapOf("history" to snapshot))
+    }
+
+    fun deleteHistoryForPeer(peerIp: String) {
+        val normalized = BeamProtocol.normalizeIp(peerIp)
+        if (normalized.isEmpty()) return
+        val snapshot = synchronized(historyLock) {
+            val removed = history.removeAll {
+                BeamProtocol.normalizeIp(it.peerIp) == normalized
+            }
+            if (!removed) return
+            prefs.edit()
+                .putString(BeamProtocol.KEY_HISTORY, TransferRecord.listToJsonString(history))
+                .apply()
+            history.map { it.toMap() }
+        }
+        emitEvent("historyUpdated", mapOf("history" to snapshot))
     }
 
     private fun addHistory(record: TransferRecord) {

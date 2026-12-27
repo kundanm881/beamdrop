@@ -106,15 +106,24 @@ class HomeShell extends GetView<AppController> {
           );
         }),
         actions: [
-          Obx(
-            () => controller.currentTabIndex.value == 0
-                ? IconButton(
-                    tooltip: 'Receive info',
-                    onPressed: () => showDeviceReceiveSheet(context, controller),
-                    icon: const Icon(Icons.info_outline_rounded),
-                  )
-                : const SizedBox.shrink(),
-          ),
+          Obx(() {
+            final tab = controller.currentTabIndex.value;
+            if (tab == 0) {
+              return IconButton(
+                tooltip: 'Receive info',
+                onPressed: () => showDeviceReceiveSheet(context, controller),
+                icon: const Icon(Icons.info_outline_rounded),
+              );
+            }
+            if (tab == 1) {
+              return IconButton(
+                tooltip: 'New group chat',
+                onPressed: () => showCreateGroupSheet(context, controller),
+                icon: const Icon(Icons.group_add_rounded),
+              );
+            }
+            return const SizedBox.shrink();
+          }),
         ],
       ),
       body: Obx(

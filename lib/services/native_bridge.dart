@@ -206,6 +206,9 @@ class NativeBridge {
     required int targetPort,
     required String messageId,
     required String text,
+    String? groupId,
+    String? groupName,
+    List<GroupMember>? groupMembers,
   }) async {
     final map = await _method.invokeMapMethod<dynamic, dynamic>(
       'sendChatMessage',
@@ -214,6 +217,10 @@ class NativeBridge {
         'targetPort': targetPort,
         'messageId': messageId,
         'text': text,
+        'groupId': ?groupId,
+        'groupName': ?groupName,
+        if (groupMembers != null && groupMembers.isNotEmpty)
+          'groupMembers': groupMembers.map((m) => m.toMap()).toList(),
       },
     );
     return (
@@ -328,6 +335,22 @@ class NativeBridge {
 
   Future<void> clearHistory() async {
     await _method.invokeMethod('clearHistory');
+  }
+
+  Future<void> deleteHistoryRecord(String id) async {
+    try {
+      await _method.invokeMethod('deleteHistoryRecord', {'id': id});
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
+  }
+
+  Future<void> deleteHistoryForPeer(String peerIp) async {
+    try {
+      await _method.invokeMethod('deleteHistoryForPeer', {'peerIp': peerIp});
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
   }
 
   Future<({bool ok, String? error})> openFile({

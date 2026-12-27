@@ -223,9 +223,16 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
                 (payload["peerPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT
             val text = (payload["text"] as? String) ?: ""
             val ts = (payload["timestampMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
-            val viewingThisChat = isUiResumed && activeChatPeerIp == peerIp
+            val groupId = (payload["groupId"] as? String)?.trim()?.ifEmpty { null }
+            val groupName = (payload["groupName"] as? String)?.trim()?.ifEmpty { null }
+            val viewingThisChat = isUiResumed && (
+                (groupId == null && activeChatPeerIp == peerIp) ||
+                    (groupId != null && activeChatPeerIp == "group:$groupId")
+                )
             if (!viewingThisChat && peerIp.isNotEmpty() && text.isNotEmpty()) {
-                chatNotifications.showChatNotification(peerIp, peerName, peerPort, text, ts)
+                val notifTitle = groupName ?: peerName
+                val notifBody = if (groupName != null) "$peerName: $text" else text
+                chatNotifications.showChatNotification(peerIp, notifTitle, peerPort, notifBody, ts)
             }
             if (uiEventListener == null) {
                 synchronized(pendingChatMessages) {

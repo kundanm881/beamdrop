@@ -223,17 +223,19 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('BeamDrop'), findsOneWidget);
+      // Opens on Chats tab by default
+      expect(find.text('No chats yet'), findsOneWidget);
+      expect(find.byTooltip('New group chat'), findsOneWidget);
       expect(find.text('Nearby'), findsOneWidget);
-      expect(find.text('Chats'), findsOneWidget);
+      expect(find.text('Chats'), findsNWidgets(2));
       expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Send'), findsNothing);
       expect(find.text('Transfers'), findsNothing);
       expect(find.byType(SegmentedButton<String>), findsNothing);
 
-      await tester.tap(find.text('Chats'));
+      await tester.tap(find.text('Nearby'));
       await tester.pump();
-      expect(find.text('No chats yet'), findsOneWidget);
+      expect(find.text('BeamDrop'), findsOneWidget);
 
       await tester.tap(find.text('Settings'));
       await tester.pump();
@@ -254,6 +256,8 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
+      await tester.tap(find.text('Nearby'));
+      await tester.pump();
       await tester.tap(find.byIcon(Icons.qr_code_2_rounded));
       await tester.pumpAndSettle();
 
@@ -350,6 +354,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
 
       expect(startDiscoveryCalls, 0);
+      await tester.tap(find.text('Nearby'));
+      await tester.pump();
       await tester.tap(find.byTooltip('Scan for new devices'));
       await tester.pump();
       expect(startDiscoveryCalls, 1);
@@ -434,6 +440,8 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
+      await tester.tap(find.text('Nearby'));
+      await tester.pump();
       await tester.scrollUntilVisible(
         find.text('Chat'),
         200,
@@ -489,6 +497,8 @@ void main() {
       ];
       controller.typingByPeer[peer.ip] = true;
 
+      await tester.tap(find.text('Nearby'));
+      await tester.pump();
       await tester.scrollUntilVisible(
         find.text('Chat'),
         200,
@@ -541,6 +551,8 @@ void main() {
         ),
       );
 
+      await tester.tap(find.text('Nearby'));
+      await tester.pump();
       await tester.scrollUntilVisible(
         find.text('Chat'),
         200,
@@ -680,6 +692,48 @@ void main() {
       expect(find.text('At my desk'), findsOneWidget);
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
+    });
+
+    testWidgets('long-press chat card shows delete options and creates group',
+        (WidgetTester tester) async {
+      final controller = AppController();
+      await tester.pumpWidget(BeamDropApp(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      controller.peers.add(
+        const PeerDevice(
+          id: 'p1',
+          name: 'Pixel 9',
+          ip: '192.168.1.42',
+          port: 45454,
+          transport: 'lan',
+          status: 'connected',
+        ),
+      );
+      await tester.pump();
+
+      // Long-press conversation card in default Chats tab
+      await tester.longPress(find.text('Pixel 9'));
+      await tester.pumpAndSettle();
+      expect(find.text('Delete chat'), findsOneWidget);
+      expect(find.text('Delete shared files'), findsOneWidget);
+      expect(find.text('Remove connection'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Create group chat from Chats AppBar action
+      await tester.tap(find.byTooltip('New group chat'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Group name'),
+        'Team Share',
+      );
+      await tester.tap(find.text('Pixel 9').last);
+      await tester.pump();
+      await tester.tap(find.text('Create Group'));
+      await tester.pumpAndSettle();
+      expect(find.text('Team Share created'), findsOneWidget);
     });
   });
 }

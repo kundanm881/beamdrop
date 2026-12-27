@@ -502,6 +502,69 @@ class IncomingRequest {
   }
 }
 
+class GroupMember {
+  const GroupMember({
+    required this.ip,
+    required this.name,
+    required this.port,
+  });
+
+  final String ip;
+  final String name;
+  final int port;
+
+  PeerDevice toPeerDevice() => PeerDevice(
+        id: 'chat_$ip',
+        name: name.isEmpty ? ip : name,
+        ip: ip,
+        port: port > 0 ? port : 45454,
+        transport: 'lan',
+        status: 'connected',
+      );
+
+  Map<String, dynamic> toMap() => {
+        'ip': ip,
+        'name': name,
+        'port': port,
+      };
+
+  factory GroupMember.fromMap(Map<dynamic, dynamic> map) {
+    return GroupMember(
+      ip: (map['ip'] as String?)?.trim() ?? '',
+      name: (map['name'] as String?)?.trim() ?? '',
+      port: ((map['port'] as num?)?.toInt()) ?? 45454,
+    );
+  }
+}
+
+class GroupChat {
+  const GroupChat({
+    required this.id,
+    required this.name,
+    required this.members,
+    required this.createdAtMs,
+  });
+
+  final String id;
+  final String name;
+  final List<GroupMember> members;
+  final int createdAtMs;
+
+  String get threadKey => 'group:$id';
+
+  GroupChat copyWith({
+    String? name,
+    List<GroupMember>? members,
+  }) {
+    return GroupChat(
+      id: id,
+      name: name ?? this.name,
+      members: members ?? this.members,
+      createdAtMs: createdAtMs,
+    );
+  }
+}
+
 class ChatMessage {
   const ChatMessage({
     required this.id,
@@ -513,6 +576,9 @@ class ChatMessage {
     required this.timestampMs,
     this.status = 'sent',
     this.error,
+    this.groupId,
+    this.groupName,
+    this.groupMembers = const [],
   });
 
   final String id;
@@ -524,10 +590,14 @@ class ChatMessage {
   final int timestampMs;
   final String status; // 'sending', 'sent', 'received', 'read', 'failed'
   final String? error;
+  final String? groupId;
+  final String? groupName;
+  final List<GroupMember> groupMembers;
 
   bool get isSent => direction == 'sent';
   bool get isRead => status == 'read';
   bool get isReceived => status == 'received' || status == 'read';
+  bool get isGroup => groupId != null && groupId!.isNotEmpty;
 
   ChatMessage copyWith({
     String? status,
@@ -543,10 +613,23 @@ class ChatMessage {
       timestampMs: timestampMs,
       status: status ?? this.status,
       error: error,
+      groupId: groupId,
+      groupName: groupName,
+      groupMembers: groupMembers,
     );
   }
 
   factory ChatMessage.fromMap(Map<dynamic, dynamic> map) {
+    final rawMembers = map['groupMembers'] as List<dynamic>?;
+    final members = rawMembers == null
+        ? const <GroupMember>[]
+        : rawMembers
+            .whereType<Map<dynamic, dynamic>>()
+            .map(GroupMember.fromMap)
+            .where((m) => m.ip.isNotEmpty)
+            .toList();
+    final rawGroupId = (map['groupId'] as String?)?.trim();
+    final rawGroupName = (map['groupName'] as String?)?.trim();
     return ChatMessage(
       id: (map['id'] as String?) ?? '',
       peerIp: (map['peerIp'] as String?) ?? '',
@@ -558,6 +641,10 @@ class ChatMessage {
           DateTime.now().millisecondsSinceEpoch,
       status: (map['status'] as String?) ?? 'received',
       error: map['error'] as String?,
+      groupId: (rawGroupId != null && rawGroupId.isNotEmpty) ? rawGroupId : null,
+      groupName:
+          (rawGroupName != null && rawGroupName.isNotEmpty) ? rawGroupName : null,
+      groupMembers: members,
     );
   }
 }

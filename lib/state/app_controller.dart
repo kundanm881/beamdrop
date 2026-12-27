@@ -28,7 +28,7 @@ class AppController extends GetxController {
   final backgroundServiceRunning = false.obs;
   final themeMode = ThemeMode.system.obs;
 
-  final currentTabIndex = 0.obs;
+  final currentTabIndex = 1.obs; // Default to Chats tab
 
   final peers = <PeerDevice>[].obs;
   final installedApps = <InstalledApp>[].obs;
@@ -51,6 +51,8 @@ class AppController extends GetxController {
   final typingByPeer = <String, bool>{}.obs;
   final activeChatPeerIp = Rxn<String>();
   final chatPeersByIp = <String, PeerDevice>{}.obs;
+  final groupsById = <String, GroupChat>{}.obs;
+  final _hiddenPeerIps = <String>{}.obs;
   final Map<String, Timer> _typingResetTimers = {};
   final Set<String> _sentReadIds = {};
   int _chatCounter = 0;
@@ -718,14 +720,17 @@ class AppController extends GetxController {
   List<PeerDevice> get chatThreadPeers {
     final merged = <String, PeerDevice>{};
     for (final p in peers) {
-      if (p.canSendDirectly) {
+      if (p.canSendDirectly && !_hiddenPeerIps.contains(p.ip)) {
         merged[p.ip] = p;
       }
     }
     for (final entry in chatPeersByIp.entries) {
-      merged.putIfAbsent(entry.key, () => entry.value);
+      if (!_hiddenPeerIps.contains(entry.key)) {
+        merged.putIfAbsent(entry.key, () => entry.value);
+      }
     }
     for (final ip in chatMessagesByPeer.keys) {
+      if (ip.startsWith('group:') || _hiddenPeerIps.contains(ip)) continue;
       final msgs = chatMessagesByPeer[ip];
       if (msgs != null && msgs.isNotEmpty) {
         merged.putIfAbsent(
@@ -742,7 +747,9 @@ class AppController extends GetxController {
       }
     }
     for (final r in history) {
-      if (r.peerIp.isNotEmpty && r.peerIp != '0.0.0.0') {
+      if (r.peerIp.isNotEmpty &&
+          r.peerIp != '0.0.0.0' &&
+          !_hiddenPeerIps.contains(r.peerIp)) {
         merged.putIfAbsent(
           r.peerIp,
           () => PeerDevice(
@@ -765,6 +772,22 @@ class AppController extends GetxController {
       final bUnread = unreadChatCountFor(b.ip);
       if (aUnread != bUnread) return bUnread.compareTo(aUnread);
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return list;
+  }
+
+  List<GroupChat> get sortedGroups {
+    final list = groupsById.values.toList();
+    list.sort((a, b) {
+      final aMsgs = chatMessagesByPeer[a.threadKey];
+      final bMsgs = chatMessagesByPeer[b.threadKey];
+      final aTs = (aMsgs != null && aMsgs.isNotEmpty)
+          ? aMsgs.last.timestampMs
+          : a.createdAtMs;
+      final bTs = (bMsgs != null && bMsgs.isNotEmpty)
+          ? bMsgs.last.timestampMs
+          : b.createdAtMs;
+      return bTs.compareTo(aTs);
     });
     return list;
   }
@@ -800,8 +823,53 @@ class AppController extends GetxController {
   void _ingestIncomingChatMessage(Map<dynamic, dynamic> raw) {
     final msg = ChatMessage.fromMap(raw);
     if (msg.peerIp.isEmpty || msg.text.trim().isEmpty) return;
+    _hiddenPeerIps.remove(msg.peerIp);
     _rememberChatPeer(msg.peerIp, msg.peerName, msg.peerPort);
     _setPeerTyping(msg.peerIp, false);
+
+    if (msg.isGroup) {
+      final gid = msg.groupId!;
+      final gKey = 'group:$gid';
+      final myIp = deviceInfo.value?.primaryIp;
+      final memberMap = <String, GroupMember>{};
+      final existingGroup = groupsById[gid];
+      if (existingGroup != null) {
+        for (final m in existingGroup.members) {
+          memberMap[m.ip] = m;
+        }
+      }
+      for (final m in msg.groupMembers) {
+        if (m.ip != myIp) {
+          memberMap[m.ip] = m;
+        }
+      }
+      memberMap[msg.peerIp] = GroupMember(
+        ip: msg.peerIp,
+        name: msg.peerName,
+        port: msg.peerPort,
+      );
+      groupsById[gid] = GroupChat(
+        id: gid,
+        name: msg.groupName ?? existingGroup?.name ?? 'Group Chat',
+        members: memberMap.values.toList(),
+        createdAtMs: existingGroup?.createdAtMs ?? msg.timestampMs,
+      );
+      groupsById.refresh();
+
+      final existing = List<ChatMessage>.from(
+        chatMessagesByPeer[gKey] ?? const [],
+      );
+      if (existing.any((m) => m.id == msg.id)) return;
+      existing.add(msg);
+      chatMessagesByPeer[gKey] = existing;
+      chatMessagesByPeer.refresh();
+
+      if (activeChatPeerIp.value != gKey) {
+        chatUnreadByPeer[gKey] = (chatUnreadByPeer[gKey] ?? 0) + 1;
+        chatUnreadByPeer.refresh();
+      }
+      return;
+    }
 
     final existing = List<ChatMessage>.from(
       chatMessagesByPeer[msg.peerIp] ?? const [],
@@ -925,6 +993,189 @@ class AppController extends GetxController {
     chatUnreadByPeer.remove(peerIp);
     chatMessagesByPeer.refresh();
     chatUnreadByPeer.refresh();
+  }
+
+  void deleteMessage(String threadKey, String messageId) {
+    final existing = chatMessagesByPeer[threadKey];
+    if (existing == null) return;
+    final updated = existing.where((m) => m.id != messageId).toList();
+    if (updated.isEmpty) {
+      chatMessagesByPeer.remove(threadKey);
+    } else {
+      chatMessagesByPeer[threadKey] = updated;
+    }
+    chatMessagesByPeer.refresh();
+    _sentReadIds.remove(messageId);
+  }
+
+  Future<void> deleteTransferRecord(String recordId) async {
+    history.removeWhere((r) => r.id == recordId);
+    await _bridge.deleteHistoryRecord(recordId);
+    _showNotice('File removed from chat');
+  }
+
+  Future<void> deleteTransfersForPeer(String peerIp) async {
+    history.removeWhere((r) => r.peerIp == peerIp);
+    await _bridge.deleteHistoryForPeer(peerIp);
+    _showNotice('Shared files deleted');
+  }
+
+  Future<void> removeConnection(PeerDevice peer) async {
+    _hiddenPeerIps.add(peer.ip);
+    chatPeersByIp.remove(peer.ip);
+    chatUnreadByPeer.remove(peer.ip);
+    typingByPeer.remove(peer.ip);
+    chatPeersByIp.refresh();
+    chatUnreadByPeer.refresh();
+    typingByPeer.refresh();
+    if (peer.transport == 'manual') {
+      await removeManualPeer(peer.id);
+    } else if (peer.transport == 'wifi_direct' && peer.status == 'connected') {
+      await disconnectWifiDirect();
+    }
+    _showNotice('Removed connection to ${peer.name}');
+  }
+
+  GroupChat createGroupChat({
+    required String name,
+    required List<PeerDevice> selectedPeers,
+  }) {
+    final cleanName = name.trim().isEmpty ? 'Group Chat' : name.trim();
+    final id = 'grp_${DateTime.now().microsecondsSinceEpoch}_${++_chatCounter}';
+    final members = selectedPeers
+        .where((p) => p.canSendDirectly)
+        .map((p) => GroupMember(ip: p.ip, name: p.name, port: p.port))
+        .toList();
+    final group = GroupChat(
+      id: id,
+      name: cleanName,
+      members: members,
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    groupsById[id] = group;
+    groupsById.refresh();
+    return group;
+  }
+
+  void openGroupChat(GroupChat group) {
+    final key = group.threadKey;
+    activeChatPeerIp.value = key;
+    unawaited(_bridge.setActiveChatPeer(key));
+    if (chatUnreadByPeer.containsKey(key)) {
+      chatUnreadByPeer.remove(key);
+      chatUnreadByPeer.refresh();
+    }
+  }
+
+  void closeGroupChat(String groupId) {
+    final key = 'group:$groupId';
+    if (activeChatPeerIp.value == key) {
+      activeChatPeerIp.value = null;
+      unawaited(_bridge.setActiveChatPeer(null));
+    }
+  }
+
+  void deleteGroup(String groupId) {
+    final key = 'group:$groupId';
+    groupsById.remove(groupId);
+    groupsById.refresh();
+    clearChat(key);
+    _showNotice('Group deleted');
+  }
+
+  Future<void> sendGroupMessage(GroupChat group, String rawText) async {
+    final text = rawText.trim();
+    if (text.isEmpty || group.members.isEmpty) return;
+
+    final id = 'msg_${DateTime.now().microsecondsSinceEpoch}_${++_chatCounter}';
+    final myInfo = deviceInfo.value;
+    final roster = <GroupMember>[
+      ...group.members,
+      if (myInfo != null &&
+          myInfo.primaryIp.isNotEmpty &&
+          myInfo.primaryIp != '0.0.0.0')
+        GroupMember(
+          ip: myInfo.primaryIp,
+          name: myInfo.name,
+          port: myInfo.port,
+        ),
+    ];
+
+    final outgoing = ChatMessage(
+      id: id,
+      peerIp: group.threadKey,
+      peerName: group.name,
+      peerPort: 45454,
+      text: text,
+      direction: 'sent',
+      timestampMs: DateTime.now().millisecondsSinceEpoch,
+      status: 'sending',
+      groupId: group.id,
+      groupName: group.name,
+      groupMembers: roster,
+    );
+    _appendChatMessage(outgoing);
+
+    var anyDelivered = false;
+    String? lastError;
+    await Future.wait(
+      group.members.map((member) async {
+        final res = await _bridge.sendChatMessage(
+          targetIp: member.ip,
+          targetPort: member.port,
+          messageId: id,
+          text: text,
+          groupId: group.id,
+          groupName: group.name,
+          groupMembers: roster,
+        );
+        if (res.ok) {
+          anyDelivered = true;
+        } else {
+          lastError = res.error;
+        }
+      }),
+    );
+
+    _updateChatMessage(
+      group.threadKey,
+      outgoing.copyWith(
+        status: anyDelivered ? 'received' : 'failed',
+        error: anyDelivered ? null : (lastError ?? 'No group members reachable'),
+      ),
+    );
+    if (!anyDelivered) {
+      _showNotice(lastError ?? 'No group members reachable', isError: true);
+    }
+  }
+
+  Future<void> pickAndSendFilesToGroup(
+    GroupChat group, {
+    String mimeType = '*/*',
+    List<String>? extraMimeTypes,
+  }) async {
+    try {
+      final picked = await _bridge.pickFiles(
+        mimeType: mimeType,
+        multiple: true,
+        extraMimeTypes: extraMimeTypes,
+      );
+      if (picked.isNotEmpty) {
+        await sendFilesToGroup(group, picked);
+      }
+    } catch (e) {
+      _showNotice('File picker failed: $e', isError: true);
+    }
+  }
+
+  Future<void> sendFilesToGroup(GroupChat group, List<ShareItem> items) async {
+    if (items.isEmpty || group.members.isEmpty) return;
+    await Future.wait(
+      group.members.map(
+        (member) => sendFilesDirectlyToPeer(member.toPeerDevice(), items),
+      ),
+    );
+    _showNotice('Sending ${items.length} item(s) to ${group.name}');
   }
 
   Future<void> sendChatMessage(PeerDevice peer, String rawText) async {
