@@ -91,14 +91,14 @@ class NearbyScreen extends GetView<AppController> {
                       ),
                       const SizedBox(width: 4),
                       IconButton.filledTonal(
-                        tooltip: scanning ? 'Stop scan' : 'Rescan',
+                        tooltip: scanning ? 'Stop scan' : 'Scan for new devices',
                         onPressed: () => scanning
                             ? controller.stopDiscovery()
                             : controller.startDiscovery(),
                         icon: Icon(
                           scanning
                               ? Icons.pause_rounded
-                              : Icons.refresh_rounded,
+                              : Icons.radar_rounded,
                           size: 20,
                         ),
                       ),
@@ -117,6 +117,9 @@ class NearbyScreen extends GetView<AppController> {
                     peers: peers,
                     isScanning: scanning,
                     onPeerTap: (peer) => _handlePeerTap(context, peer),
+                    onCenterTap: () => scanning
+                        ? controller.stopDiscovery()
+                        : controller.startDiscovery(),
                   );
                 }),
               ],
@@ -328,9 +331,14 @@ class NearbyScreen extends GetView<AppController> {
                     ),
                     const Spacer(),
                     TextButton.icon(
-                      onPressed: controller.startDiscovery,
-                      icon: const Icon(Icons.radar_rounded, size: 16),
-                      label: const Text('Scan'),
+                      onPressed: () => scanning
+                          ? controller.stopDiscovery()
+                          : controller.startDiscovery(),
+                      icon: Icon(
+                        scanning ? Icons.pause_rounded : Icons.radar_rounded,
+                        size: 16,
+                      ),
+                      label: Text(scanning ? 'Stop' : 'Scan'),
                     ),
                   ],
                 ),
@@ -359,7 +367,7 @@ class NearbyScreen extends GetView<AppController> {
                         Text(
                           scanning
                               ? 'Searching via mDNS & Wi-Fi Direct...'
-                              : 'No devices found yet',
+                              : 'Radar is off',
                           style:
                               Theme.of(context).textTheme.titleSmall?.copyWith(
                                     fontWeight: FontWeight.w600,
@@ -367,13 +375,23 @@ class NearbyScreen extends GetView<AppController> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Open BeamDrop on another Android phone on the same Wi-Fi, turn on a hotspot, or tap "IP" to connect directly.',
+                          scanning
+                              ? 'Keep BeamDrop open on the other Android phone, or use QR / IP to connect directly.'
+                              : 'Tap Scan (or the center radar icon) when you want to find and add a new device, or connect via QR / IP.',
                           textAlign: TextAlign.center,
                           style:
                               Theme.of(context).textTheme.bodySmall?.copyWith(
                                     color: scheme.onSurfaceVariant,
                                   ),
                         ),
+                        if (!scanning) ...[
+                          const SizedBox(height: 14),
+                          FilledButton.tonalIcon(
+                            onPressed: controller.startDiscovery,
+                            icon: const Icon(Icons.radar_rounded, size: 18),
+                            label: const Text('Scan for Devices'),
+                          ),
+                        ],
                       ],
                     ),
                   )

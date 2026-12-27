@@ -239,6 +239,7 @@ void main() {
       await tester.pump();
       expect(find.text('Device & Receiving'), findsOneWidget);
       expect(find.text('Run in background'), findsOneWidget);
+      expect(find.text('Edit'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Kotlin Connection Engine'),
         200,
@@ -278,10 +279,80 @@ void main() {
       );
 
       final radarCenter = tester.getCenter(find.byType(RadarWidget));
-      final iconCenter =
-          tester.getCenter(find.byIcon(Icons.wifi_tethering_rounded));
+      final iconCenter = tester.getCenter(find.byIcon(Icons.radar_rounded));
       expect(iconCenter.dx, closeTo(radarCenter.dx, 0.5));
       expect(iconCenter.dy, closeTo(radarCenter.dy, 0.5));
+    });
+
+    testWidgets('radar discovery is off by default until user taps scan',
+        (WidgetTester tester) async {
+      var startDiscoveryCalls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (call) async {
+        switch (call.method) {
+          case 'startDiscovery':
+            startDiscoveryCalls++;
+            return true;
+          case 'getDeviceInfo':
+            return {
+              'id': 'test-device',
+              'name': 'Test Phone',
+              'port': 45454,
+              'primaryIp': '192.168.1.20',
+              'addresses': [
+                {'ip': '192.168.1.20', 'interface': 'wlan0', 'kind': 'wifi'},
+              ],
+              'connectionUri': 'beamdrop://connect?ip=192.168.1.20&port=45454',
+              'autoAccept': false,
+              'model': 'TestModel',
+              'manufacturer': 'Google',
+              'androidVersion': '15',
+              'sdkInt': 35,
+              'wifiDirect': {
+                'supported': true,
+                'enabled': true,
+                'connected': false,
+                'isGroupOwner': false,
+              },
+            };
+          case 'getPermissions':
+          case 'requestPermissions':
+            return {
+              'nearbyDevices': true,
+              'storage': true,
+              'notifications': true,
+              'installPackages': true,
+              'sdkInt': 35,
+              'allCoreGranted': true,
+            };
+          case 'getPeers':
+          case 'getHistory':
+          case 'getInstalledApps':
+          case 'consumePendingSharedItems':
+          case 'consumePendingChatMessages':
+            return <dynamic>[];
+          case 'consumePendingOpenChat':
+            return null;
+          case 'getWifiDirectState':
+            return {
+              'supported': true,
+              'enabled': true,
+              'connected': false,
+              'isGroupOwner': false,
+            };
+          default:
+            return true;
+        }
+      });
+
+      await tester.pumpWidget(const BeamDropApp());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(startDiscoveryCalls, 0);
+      await tester.tap(find.byTooltip('Scan for new devices'));
+      await tester.pump();
+      expect(startDiscoveryCalls, 1);
     });
 
     testWidgets('opens chat from peer card and sends a message',
@@ -488,6 +559,127 @@ void main() {
       expect(find.text('Gallery'), findsOneWidget);
       expect(find.text('Audio'), findsOneWidget);
       expect(find.text('Apps'), findsOneWidget);
+    });
+
+    testWidgets('opens Edit Profile sheet in Settings and saves updates',
+        (WidgetTester tester) async {
+      Map<dynamic, dynamic>? savedArgs;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (call) async {
+        switch (call.method) {
+          case 'getDeviceInfo':
+            return {
+              'id': 'test-device',
+              'name': 'Test Phone',
+              'profileBio': 'Ready to drop',
+              'profileAvatar': 'person',
+              'profileColor': 0xFF0E7490,
+              'port': 45454,
+              'primaryIp': '192.168.1.20',
+              'addresses': [
+                {'ip': '192.168.1.20', 'interface': 'wlan0', 'kind': 'wifi'},
+              ],
+              'connectionUri': 'beamdrop://connect?ip=192.168.1.20&port=45454',
+              'autoAccept': false,
+              'model': 'TestModel',
+              'manufacturer': 'Google',
+              'androidVersion': '15',
+              'sdkInt': 35,
+              'wifiDirect': {
+                'supported': true,
+                'enabled': true,
+                'connected': false,
+                'isGroupOwner': false,
+              },
+            };
+          case 'updateProfile':
+            savedArgs = Map<dynamic, dynamic>.from(call.arguments as Map);
+            return {
+              'id': 'test-device',
+              'name': savedArgs!['name'],
+              'profileBio': savedArgs!['bio'],
+              'profileAvatar': savedArgs!['avatar'],
+              'profileColor': savedArgs!['color'],
+              'port': 45454,
+              'primaryIp': '192.168.1.20',
+              'addresses': [
+                {'ip': '192.168.1.20', 'interface': 'wlan0', 'kind': 'wifi'},
+              ],
+              'connectionUri': 'beamdrop://connect?ip=192.168.1.20&port=45454',
+              'autoAccept': false,
+              'model': 'TestModel',
+              'manufacturer': 'Google',
+              'androidVersion': '15',
+              'sdkInt': 35,
+              'wifiDirect': {
+                'supported': true,
+                'enabled': true,
+                'connected': false,
+                'isGroupOwner': false,
+              },
+            };
+          case 'getPermissions':
+          case 'requestPermissions':
+            return {
+              'nearbyDevices': true,
+              'storage': true,
+              'notifications': true,
+              'installPackages': true,
+              'sdkInt': 35,
+              'allCoreGranted': true,
+            };
+          case 'getPeers':
+          case 'getHistory':
+          case 'getInstalledApps':
+          case 'consumePendingSharedItems':
+          case 'consumePendingChatMessages':
+            return <dynamic>[];
+          case 'consumePendingOpenChat':
+            return null;
+          case 'getWifiDirectState':
+            return {
+              'supported': true,
+              'enabled': true,
+              'connected': false,
+              'isGroupOwner': false,
+            };
+          default:
+            return true;
+        }
+      });
+
+      await tester.pumpWidget(const BeamDropApp());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.tap(find.text('Settings'));
+      await tester.pump();
+
+      expect(find.text('Test Phone'), findsOneWidget);
+      expect(find.text('Ready to drop'), findsOneWidget);
+
+      await tester.tap(find.text('Edit'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Edit Profile'), findsOneWidget);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Display name'),
+        'Kundan Phone',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Status / Bio (optional)'),
+        'At my desk',
+      );
+      await tester.tap(find.text('Save Profile'));
+      await tester.pumpAndSettle();
+
+      expect(savedArgs, isNotNull);
+      expect(savedArgs!['name'], 'Kundan Phone');
+      expect(savedArgs!['bio'], 'At my desk');
+      expect(find.text('Kundan Phone'), findsOneWidget);
+      expect(find.text('At my desk'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
     });
   });
 }

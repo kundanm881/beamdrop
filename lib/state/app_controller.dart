@@ -108,7 +108,7 @@ class AppController extends GetxController {
       if (!permissions.value.allCoreGranted) {
         permissions.value = await _bridge.requestPermissions();
       }
-      await startDiscovery();
+      // Radar discovery stays off by default until the user taps Scan.
 
       final pendingMessages = await _bridge.consumePendingChatMessages();
       for (final raw in pendingMessages) {
@@ -353,7 +353,6 @@ class AppController extends GetxController {
     try {
       permissions.value = await _bridge.requestPermissions();
       if (permissions.value.allCoreGranted) {
-        await startDiscovery();
         _showNotice('Permissions granted');
       }
     } catch (e) {

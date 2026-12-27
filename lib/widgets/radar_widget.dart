@@ -11,12 +11,14 @@ class RadarWidget extends StatefulWidget {
     required this.peers,
     required this.isScanning,
     required this.onPeerTap,
+    this.onCenterTap,
   });
 
   final String deviceName;
   final List<PeerDevice> peers;
   final bool isScanning;
   final ValueChanged<PeerDevice> onPeerTap;
+  final VoidCallback? onCenterTap;
 
   @override
   State<RadarWidget> createState() => _RadarWidgetState();
@@ -92,31 +94,48 @@ class _RadarWidgetState extends State<RadarWidget>
                   ),
                 ),
                 // Center local device icon (aligned to exact radar center)
-                Container(
-                  width: 60,
-                  height: 60,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [
-                        scheme.primary,
-                        scheme.tertiary,
-                      ],
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: scheme.primary.withValues(alpha: 0.35),
-                        blurRadius: 18,
-                        spreadRadius: 2,
+                GestureDetector(
+                  onTap: widget.onCenterTap,
+                  child: Container(
+                    width: 60,
+                    height: 60,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: widget.isScanning
+                            ? [scheme.primary, scheme.tertiary]
+                            : [
+                                scheme.surfaceContainerHighest,
+                                scheme.surfaceContainerHigh,
+                              ],
                       ),
-                    ],
-                  ),
-                  child: Icon(
-                    Icons.wifi_tethering_rounded,
-                    color: scheme.onPrimary,
-                    size: 30,
+                      border: widget.isScanning
+                          ? null
+                          : Border.all(
+                              color: scheme.primary.withValues(alpha: 0.45),
+                              width: 1.5,
+                            ),
+                      boxShadow: widget.isScanning
+                          ? [
+                              BoxShadow(
+                                color: scheme.primary.withValues(alpha: 0.35),
+                                blurRadius: 18,
+                                spreadRadius: 2,
+                              ),
+                            ]
+                          : null,
+                    ),
+                    child: Icon(
+                      widget.isScanning
+                          ? Icons.wifi_tethering_rounded
+                          : Icons.radar_rounded,
+                      color: widget.isScanning
+                          ? scheme.onPrimary
+                          : scheme.primary,
+                      size: 30,
+                    ),
                   ),
                 ),
                 // Device name label positioned below center without offsetting the icon

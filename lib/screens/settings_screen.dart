@@ -6,6 +6,28 @@ import '../state/app_controller.dart';
 class SettingsScreen extends GetView<AppController> {
   const SettingsScreen({super.key});
 
+  static const _avatarIcons = <String, IconData>{
+    'person': Icons.person_rounded,
+    'smartphone': Icons.smartphone_rounded,
+    'bolt': Icons.bolt_rounded,
+    'rocket': Icons.rocket_launch_rounded,
+    'laptop': Icons.laptop_mac_rounded,
+    'headphones': Icons.headphones_rounded,
+    'games': Icons.sports_esports_rounded,
+    'star': Icons.star_rounded,
+  };
+
+  static const _avatarColors = <int>[
+    0xFF0E7490,
+    0xFF4F46E5,
+    0xFF0EA5E9,
+    0xFF16A34A,
+    0xFF8B5CF6,
+    0xFFEC4899,
+    0xFFF59E0B,
+    0xFFEF4444,
+  ];
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -13,6 +35,8 @@ class SettingsScreen extends GetView<AppController> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
       children: [
+        _buildProfileCard(context),
+        const SizedBox(height: 18),
         _sectionTitle(context, 'Device & Receiving'),
         Card(
           elevation: 0,
@@ -23,18 +47,6 @@ class SettingsScreen extends GetView<AppController> {
           ),
           child: Column(
             children: [
-              Obx(
-                () => ListTile(
-                  leading: const Icon(Icons.smartphone_rounded),
-                  title: const Text('Device Name'),
-                  subtitle: Text(
-                    controller.deviceInfo.value?.name ?? 'BeamDrop Device',
-                  ),
-                  trailing: const Icon(Icons.edit_rounded, size: 18),
-                  onTap: () => _showRenameDialog(context),
-                ),
-              ),
-              const Divider(height: 1),
               Obx(
                 () => SwitchListTile(
                   secondary: const Icon(Icons.download_done_rounded),
@@ -257,37 +269,262 @@ class SettingsScreen extends GetView<AppController> {
     );
   }
 
-  Future<void> _showRenameDialog(BuildContext context) async {
-    final textController = TextEditingController(
-      text: controller.deviceInfo.value?.name ?? '',
-    );
-    final updated = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename Device'),
-        content: TextField(
-          controller: textController,
-          autofocus: true,
-          maxLength: 36,
-          decoration: const InputDecoration(
-            labelText: 'Visible name',
-            hintText: 'e.g. Rohan\'s Phone',
-          ),
+  Widget _buildProfileCard(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      elevation: 0,
+      color: scheme.primaryContainer.withValues(alpha: 0.42),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.4)),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: () => _showEditProfileSheet(context),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Obx(() {
+            final info = controller.deviceInfo.value;
+            final name = info?.name ?? 'BeamDrop Device';
+            final bio = info?.profileBio ?? '';
+            final avatarKey = info?.profileAvatar ?? 'person';
+            final avatarColor = Color(info?.profileColor ?? 0xFF0E7490);
+            final iconData = _avatarIcons[avatarKey] ?? Icons.person_rounded;
+
+            return Row(
+              children: [
+                CircleAvatar(
+                  radius: 28,
+                  backgroundColor: avatarColor,
+                  child: Icon(iconData, color: Colors.white, size: 28),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w800,
+                            ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        bio.isNotEmpty
+                            ? bio
+                            : 'Tap to customize your profile & status',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonalIcon(
+                  onPressed: () => _showEditProfileSheet(context),
+                  icon: const Icon(Icons.edit_rounded, size: 16),
+                  label: const Text('Edit'),
+                ),
+              ],
+            );
+          }),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(textController.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
-    if (updated != null && updated.isNotEmpty) {
-      await controller.updateDeviceName(updated);
-    }
+  }
+
+  Future<void> _showEditProfileSheet(BuildContext context) async {
+    final info = controller.deviceInfo.value;
+    final nameController = TextEditingController(text: info?.name ?? '');
+    final bioController = TextEditingController(text: info?.profileBio ?? '');
+    var selectedAvatar = _avatarIcons.containsKey(info?.profileAvatar)
+        ? info!.profileAvatar
+        : 'person';
+    var selectedColor = info?.profileColor ?? _avatarColors.first;
+    String? nameError;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final scheme = Theme.of(ctx).colorScheme;
+            final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
+            return SafeArea(
+              top: false,
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, bottomInset + 24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Edit Profile',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(ctx).textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                    const SizedBox(height: 16),
+                    Center(
+                      child: CircleAvatar(
+                        radius: 38,
+                        backgroundColor: Color(selectedColor),
+                        child: Icon(
+                          _avatarIcons[selectedAvatar] ?? Icons.person_rounded,
+                          color: Colors.white,
+                          size: 38,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Avatar Icon',
+                      style: Theme.of(ctx).textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        for (final entry in _avatarIcons.entries)
+                          ChoiceChip(
+                            showCheckmark: false,
+                            selected: selectedAvatar == entry.key,
+                            onSelected: (_) {
+                              setSheetState(() => selectedAvatar = entry.key);
+                            },
+                            label: Icon(
+                              entry.value,
+                              size: 20,
+                              color: selectedAvatar == entry.key
+                                  ? Color(selectedColor)
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      'Color',
+                      style: Theme.of(ctx).textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        for (final colorVal in _avatarColors)
+                          InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () {
+                              setSheetState(() => selectedColor = colorVal);
+                            },
+                            child: Container(
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                color: Color(colorVal),
+                                shape: BoxShape.circle,
+                                border: selectedColor == colorVal
+                                    ? Border.all(
+                                        color: scheme.onSurface,
+                                        width: 2.5,
+                                      )
+                                    : null,
+                              ),
+                              child: selectedColor == colorVal
+                                  ? const Icon(
+                                      Icons.check_rounded,
+                                      color: Colors.white,
+                                      size: 18,
+                                    )
+                                  : null,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: nameController,
+                      maxLength: 36,
+                      textCapitalization: TextCapitalization.words,
+                      decoration: InputDecoration(
+                        labelText: 'Display name',
+                        hintText: 'e.g. Rohan\'s Phone',
+                        errorText: nameError,
+                        prefixIcon: const Icon(Icons.badge_outlined),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: bioController,
+                      maxLength: 60,
+                      textCapitalization: TextCapitalization.sentences,
+                      decoration: const InputDecoration(
+                        labelText: 'Status / Bio (optional)',
+                        hintText: 'e.g. Available to share',
+                        prefixIcon: Icon(Icons.notes_rounded),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () => Navigator.of(ctx).pop(),
+                            child: const Text('Cancel'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          flex: 2,
+                          child: FilledButton.icon(
+                            onPressed: () async {
+                              final trimmedName = nameController.text.trim();
+                              if (trimmedName.isEmpty) {
+                                setSheetState(
+                                  () => nameError = 'Enter a display name',
+                                );
+                                return;
+                              }
+                              Navigator.of(ctx).pop();
+                              await controller.updateProfile(
+                                name: trimmedName,
+                                bio: bioController.text.trim(),
+                                avatar: selectedAvatar,
+                                color: selectedColor,
+                              );
+                            },
+                            icon: const Icon(Icons.check_rounded),
+                            label: const Text('Save Profile'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 }
