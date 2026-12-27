@@ -285,9 +285,32 @@ class NativeBridge {
     }
   }
 
-  Future<void> setActiveChatPeer(String? peerIp) async {
+  Future<void> setActiveChatPeer(String? peerIp, {String? altPeerIp}) async {
     try {
-      await _method.invokeMethod('setActiveChatPeer', {'peerIp': peerIp});
+      await _method.invokeMethod('setActiveChatPeer', {
+        'peerIp': peerIp,
+        'altPeerIp': ?altPeerIp,
+      });
+    } catch (_) {
+      // Ignore on unsupported/mock channels
+    }
+  }
+
+  Future<void> showChatNotification({
+    required String peerIp,
+    required String peerName,
+    required int peerPort,
+    required String text,
+    required int timestampMs,
+  }) async {
+    try {
+      await _method.invokeMethod('showChatNotification', {
+        'peerIp': peerIp,
+        'peerName': peerName,
+        'peerPort': peerPort,
+        'text': text,
+        'timestampMs': timestampMs,
+      });
     } catch (_) {
       // Ignore on unsupported/mock channels
     }

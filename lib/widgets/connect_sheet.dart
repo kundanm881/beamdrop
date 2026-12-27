@@ -15,7 +15,9 @@ Future<void> showInternetConnectDialog(
   var mode = 'share'; // 'share' or 'enter'
   var busy = false;
   String? generatedCode = controller.currentPersistentInternetCode;
-  String? statusText;
+  String? statusText = controller.internetPeeringStatus.value.isNotEmpty
+      ? controller.internetPeeringStatus.value
+      : null;
   String? errorText;
   final codeInput = TextEditingController();
   var sheetOpen = true;
@@ -247,8 +249,17 @@ Future<void> showInternetConnectDialog(
                                       });
                                     }
                                   },
-                            icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                            label: const Text('Start Waiting for Peer'),
+                            icon: Icon(
+                              controller.internetPeeringStatus.value.isNotEmpty
+                                  ? Icons.refresh_rounded
+                                  : Icons.play_arrow_rounded,
+                              size: 18,
+                            ),
+                            label: Text(
+                              controller.internetPeeringStatus.value.isNotEmpty
+                                  ? 'Refresh Connection'
+                                  : 'Start Waiting for Peer',
+                            ),
                           ),
                         ],
                       ),

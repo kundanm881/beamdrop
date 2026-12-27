@@ -169,15 +169,18 @@ class NetworkMonitor(
             }
         }
 
-        val addrs = BeamProtocol.getLocalIpv4Addresses()
-        val localWifiOrLan = addrs.firstOrNull {
-            it["kind"] == "wifi" || it["kind"] == "wifi_direct" || it["kind"] == "hotspot"
-        } ?: addrs.firstOrNull()
+        val addrs = BeamProtocol.getLocalIpv4Addresses().filter { entry ->
+            val kind = entry["kind"]
+            val ip = entry["ip"] ?: ""
+            // Exclude cellular CGNAT (100.64.0.0/10) and 464XLAT (192.0.0.x)
+            // so mobile data addresses are never probed as local Wi-Fi IPs.
+            val isLanKind = kind == "wifi" || kind == "wifi_direct" || kind == "hotspot"
+            val isCgnat = ip.startsWith("100.") || ip.startsWith("192.0.0.")
+            isLanKind && !isCgnat
+        }
+        val localWifiOrLan = addrs.firstOrNull()
         val localIp = localWifiOrLan?.get("ip") ?: "0.0.0.0"
-        val hasLocalLan = localIp != "0.0.0.0" && (hasWifi || addrs.any {
-            val kind = it["kind"]
-            kind == "wifi" || kind == "wifi_direct" || kind == "hotspot"
-        })
+        val hasLocalLan = localIp != "0.0.0.0"
 
         val hasNetwork = hasWifi || hasCellular || hasEthernet || hasLocalLan
         // Treat internet as reachable when the network has INTERNET capability

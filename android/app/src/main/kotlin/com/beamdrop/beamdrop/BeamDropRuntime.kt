@@ -264,11 +264,8 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
             val ts = (payload["timestampMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
             val groupId = (payload["groupId"] as? String)?.trim()?.ifEmpty { null }
             val groupName = (payload["groupName"] as? String)?.trim()?.ifEmpty { null }
-            val viewingThisChat = isUiResumed && (
-                (groupId == null && activeChatPeerIp == peerIp) ||
-                    (groupId != null && activeChatPeerIp == "group:$groupId")
-                )
-            if (!viewingThisChat && peerIp.isNotEmpty() && text.isNotEmpty()) {
+            val chatOpenInForeground = isUiResumed && !activeChatPeerIp.isNullOrBlank()
+            if (!chatOpenInForeground && peerIp.isNotEmpty() && text.isNotEmpty()) {
                 val notifTitle = groupName ?: peerName
                 val notifBody = if (groupName != null) "$peerName: $text" else text
                 chatNotifications.showChatNotification(peerIp, notifTitle, peerPort, notifBody, ts)

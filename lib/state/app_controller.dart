@@ -36,6 +36,7 @@ class AppController extends GetxController {
   final peers = <PeerDevice>[].obs;
   final internetPeers = <PeerDevice>[].obs;
   final internetCode = ''.obs;
+  final internetPeeringStatus = ''.obs;
   final networkState = NetworkState.initial().obs;
   final pairedPeers = <String, PairedPeer>{}.obs;
   final peerStatusByKey = <String, String>{}.obs;
@@ -96,9 +97,11 @@ class AppController extends GetxController {
       getLocalEndpoint: () {
         final info = deviceInfo.value;
         final netIp = networkState.value.localIp;
-        final ip = (netIp.isNotEmpty && netIp != '0.0.0.0')
+        final rawIp = (netIp.isNotEmpty && netIp != '0.0.0.0')
             ? netIp
             : (info?.primaryIp ?? '0.0.0.0');
+        final isCgnat = rawIp.startsWith('100.') || rawIp.startsWith('192.0.0.');
+        final ip = isCgnat ? '0.0.0.0' : rawIp;
         return (
           deviceId: info?.id,
           localIp: ip,
@@ -207,7 +210,9 @@ class AppController extends GetxController {
         final key = canonicalPeerKeyFor(peerIp);
         final current = (chatMessagesByPeer[key] ?? const [])
             .firstWhereOrNull((m) => m.id == messageId);
-        if (current != null && current.status != 'read') {
+        if (current != null &&
+            current.status != 'read' &&
+            !(current.status == 'received' && status == 'sent')) {
           _updateChatMessage(key, current.copyWith(status: status));
         }
       },
@@ -326,6 +331,11 @@ class AppController extends GetxController {
       if (pairedPeers.isNotEmpty) {
         unawaited(_reevaluateAllRoutes());
       }
+      // Keep WebRTC peering ON by default so this device is immediately
+      // reachable on its persistent 8-digit code without tapping Start.
+      if (info.internetCode.isNotEmpty) {
+        unawaited(ensureDefaultInternetPeering());
+      }
     } catch (e) {
       _showNotice('Initialization notice: $e', isError: true);
     }
@@ -354,6 +364,9 @@ class AppController extends GetxController {
         _lastNetworkSig = nextNet.signature;
         if (!prevInternet && nextNet.hasInternet) {
           _internetService.onNetworkRestored();
+          if ((deviceInfo.value?.internetCode ?? '').isNotEmpty) {
+            unawaited(ensureDefaultInternetPeering());
+          }
         }
         if (prevSig != nextNet.signature) {
           unawaited(_reevaluateAllRoutes());
@@ -908,12 +921,42 @@ class AppController extends GetxController {
     }
   }
 
+  Future<void> ensureDefaultInternetPeering() async {
+    final code = currentPersistentInternetCode;
+    final rtcIp = InternetP2PService.peerIpForCode(code);
+    if (!networkState.value.hasInternet) {
+      internetPeeringStatus.value = 'Waiting for internet connection...';
+      return;
+    }
+    if (_internetService.isPeerSessionActiveOrConnecting(rtcIp)) {
+      return;
+    }
+    // If this code is already managed as a paired host route, let
+    // _reevaluateAllRoutes handle it instead of publishing a duplicate offer.
+    if (pairedPeers.values.any((p) => p.internetCode == code && p.isHost)) {
+      return;
+    }
+    try {
+      await startInternetNumericInvite(
+        onStatus: (s) => internetPeeringStatus.value = s,
+        onConnected: (_) => internetPeeringStatus.value = 'Connected',
+        onError: (err) => internetPeeringStatus.value = err,
+      );
+    } catch (e) {
+      internetPeeringStatus.value =
+          e.toString().replaceFirst('Exception: ', '');
+    }
+  }
+
   Future<String> regenerateInternetCode() async {
     final fresh = await _bridge.regenerateInternetCode();
     final next = (fresh != null && fresh.isNotEmpty)
         ? fresh
         : InternetP2PService.generateNumericCode();
     internetCode.value = next;
+    if ((deviceInfo.value?.internetCode ?? '').isNotEmpty) {
+      unawaited(ensureDefaultInternetPeering());
+    }
     return next;
   }
 
@@ -1143,8 +1186,12 @@ class AppController extends GetxController {
 
         // 1. Prefer Local TCP whenever on the same Wi-Fi/hotspot and reachable.
         var localOk = false;
+        final isCgnatLocal = candidateLocalIp != null &&
+            (candidateLocalIp.startsWith('100.') ||
+                candidateLocalIp.startsWith('192.0.0.'));
         if ((net.hasWifi || net.localIp != '0.0.0.0') &&
             candidateLocalIp != null &&
+            !isCgnatLocal &&
             candidateLocalIp.isNotEmpty &&
             candidateLocalIp != '0.0.0.0') {
           localOk = await _bridge.probeTcpPeer(
@@ -1685,6 +1732,17 @@ class AppController extends GetxController {
         chatUnreadByPeer[gKey] = (chatUnreadByPeer[gKey] ?? 0) + 1;
         chatUnreadByPeer.refresh();
       }
+      if (parsed.peerIp.startsWith('webrtc:')) {
+        unawaited(
+          _bridge.showChatNotification(
+            peerIp: gKey,
+            peerName: msg.groupName ?? msg.peerName,
+            peerPort: 0,
+            text: '${msg.peerName}: ${msg.text}',
+            timestampMs: msg.timestampMs,
+          ),
+        );
+      }
       return;
     }
 
@@ -1706,6 +1764,17 @@ class AppController extends GetxController {
     } else {
       chatUnreadByPeer[msg.peerIp] = (chatUnreadByPeer[msg.peerIp] ?? 0) + 1;
       chatUnreadByPeer.refresh();
+    }
+    if (parsed.peerIp.startsWith('webrtc:')) {
+      unawaited(
+        _bridge.showChatNotification(
+          peerIp: msg.peerIp,
+          peerName: msg.peerName,
+          peerPort: 0,
+          text: msg.text,
+          timestampMs: msg.timestampMs,
+        ),
+      );
     }
   }
 
@@ -1776,14 +1845,21 @@ class AppController extends GetxController {
   }
 
   void openChat(PeerDevice peer) {
-    _rememberChatPeer(peer.ip, peer.name, peer.port);
-    activeChatPeerIp.value = peer.ip;
-    unawaited(_bridge.setActiveChatPeer(peer.ip));
-    if (chatUnreadByPeer.containsKey(peer.ip)) {
-      chatUnreadByPeer.remove(peer.ip);
+    final canonical = canonicalPeerKeyFor(peer.ip);
+    final paired = pairedPeers[canonical];
+    _rememberChatPeer(canonical, peer.name, peer.port);
+    activeChatPeerIp.value = canonical;
+    unawaited(
+      _bridge.setActiveChatPeer(
+        canonical,
+        altPeerIp: paired?.localIp,
+      ),
+    );
+    if (chatUnreadByPeer.containsKey(canonical)) {
+      chatUnreadByPeer.remove(canonical);
       chatUnreadByPeer.refresh();
     }
-    final unreadIncomingIds = (chatMessagesByPeer[peer.ip] ?? const [])
+    final unreadIncomingIds = (chatMessagesByPeer[canonical] ?? const [])
         .where((m) => !m.isSent && !_sentReadIds.contains(m.id))
         .map((m) => m.id)
         .toList();
@@ -1793,7 +1869,8 @@ class AppController extends GetxController {
   }
 
   void closeChat(String peerIp) {
-    if (activeChatPeerIp.value == peerIp) {
+    final canonical = canonicalPeerKeyFor(peerIp);
+    if (activeChatPeerIp.value == canonical || activeChatPeerIp.value == peerIp) {
       activeChatPeerIp.value = null;
       unawaited(_bridge.setActiveChatPeer(null));
     }

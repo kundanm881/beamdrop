@@ -322,6 +322,34 @@ class MainActivity : FlutterActivity() {
                 if (normalized != null) {
                     chatNotifications.cancelForPeer(normalized)
                 }
+                val altIp = BeamProtocol.normalizeIp(call.argument<String>("altPeerIp"))
+                    .ifEmpty { null }
+                if (altIp != null) {
+                    chatNotifications.cancelForPeer(altIp)
+                }
+                result.success(true)
+            }
+
+            "showChatNotification" -> {
+                val chatOpenInForeground =
+                    runtime.isUiResumed && !runtime.activeChatPeerIp.isNullOrBlank()
+                if (!chatOpenInForeground) {
+                    val peerIp = BeamProtocol.normalizeIp(call.argument<String>("peerIp"))
+                    val peerName = call.argument<String>("peerName") ?: peerIp
+                    val peerPort = call.argument<Int>("peerPort") ?: BeamProtocol.DEFAULT_PORT
+                    val text = call.argument<String>("text") ?: ""
+                    val timestampMs =
+                        call.argument<Long>("timestampMs") ?: System.currentTimeMillis()
+                    if (peerIp.isNotEmpty() && text.isNotEmpty()) {
+                        chatNotifications.showChatNotification(
+                            peerIp,
+                            peerName,
+                            peerPort,
+                            text,
+                            timestampMs
+                        )
+                    }
+                }
                 result.success(true)
             }
 

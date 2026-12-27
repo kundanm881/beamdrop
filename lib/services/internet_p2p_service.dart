@@ -60,6 +60,7 @@ class WebRtcSignalPacket {
     this.localIp,
     this.localPort,
     this.internetCode,
+    this.sessionId,
   });
 
   final String kind; // 'offer' or 'answer'
@@ -71,6 +72,7 @@ class WebRtcSignalPacket {
   final String? localIp;
   final int? localPort;
   final String? internetCode;
+  final String? sessionId;
 
   /// Encodes the exact, unmodified WebRTC SDP using gzip + base64Url (`BD1O:`/`BD1A:`).
   /// Used over the 8-digit `ntfy.sh` rendezvous so libwebrtc m-lines, `mid`, `BUNDLE`,
@@ -86,6 +88,7 @@ class WebRtcSignalPacket {
         'li': localIp,
       if (localPort != null && localPort! > 0) 'lp': localPort,
       if (internetCode != null && internetCode!.isNotEmpty) 'ic': internetCode,
+      if (sessionId != null && sessionId!.isNotEmpty) 'si': sessionId,
     });
     final compressed = gzip.encode(utf8.encode(jsonText));
     final prefix = kind == 'answer' ? _legacyAnswerPrefix : _legacyInvitePrefix;
@@ -353,6 +356,7 @@ class WebRtcSignalPacket {
       final localIp = (map['li'] as String?)?.trim();
       final localPort = (map['lp'] as num?)?.toInt();
       final internetCode = (map['ic'] as String?)?.trim();
+      final sessionId = (map['si'] as String?)?.trim();
       if (sdp.isEmpty || code.isEmpty) return null;
       return WebRtcSignalPacket(
         kind: kind,
@@ -367,6 +371,9 @@ class WebRtcSignalPacket {
         localPort: (localPort != null && localPort > 0) ? localPort : null,
         internetCode: (internetCode != null && internetCode.isNotEmpty)
             ? internetCode
+            : null,
+        sessionId: (sessionId != null && sessionId.isNotEmpty)
+            ? sessionId
             : null,
       );
     } catch (_) {
@@ -420,8 +427,19 @@ class _WebRtcPeerSession {
   Timer? disconnectGraceTimer;
   _IncomingWebRtcFile? incomingFile;
 
+  bool get isIceHealthy =>
+      !disposed &&
+      iceState != RTCIceConnectionState.RTCIceConnectionStateFailed &&
+      iceState != RTCIceConnectionState.RTCIceConnectionStateClosed &&
+      iceState != RTCIceConnectionState.RTCIceConnectionStateDisconnected &&
+      connectionState != RTCPeerConnectionState.RTCPeerConnectionStateFailed &&
+      connectionState != RTCPeerConnectionState.RTCPeerConnectionStateClosed &&
+      connectionState !=
+          RTCPeerConnectionState.RTCPeerConnectionStateDisconnected;
+
   bool get isActiveOrConnecting =>
       !disposed &&
+      isIceHealthy &&
       (isOpen ||
           iceState == RTCIceConnectionState.RTCIceConnectionStateChecking ||
           iceState == RTCIceConnectionState.RTCIceConnectionStateConnected ||
@@ -548,12 +566,18 @@ class InternetP2PService {
 
   bool get _hasInternet => isInternetAvailable?.call() ?? true;
 
+  bool _isHostInviteActive(String code) =>
+      _pollingHostCodes.contains(code) &&
+      _pendingOffersByCode.containsKey(code);
+
   bool isPeerSessionOpen(String peerIp) {
     final s = _sessionFor(peerIp);
-    return s != null && !s.disposed && s.isOpen;
+    return s != null && !s.disposed && s.isOpen && s.isIceHealthy;
   }
 
   bool isPeerSessionActiveOrConnecting(String peerIp) {
+    final code = _codeFromPeerIp(peerIp);
+    if (code != null && _isHostInviteActive(code)) return true;
     final s = _sessionFor(peerIp);
     return s != null && s.isActiveOrConnecting;
   }
@@ -563,6 +587,7 @@ class InternetP2PService {
     if (!_hasInternet) return;
     for (final entry in _reconnectQueue.values.toList()) {
       if (_manuallyRemovedCodes.contains(entry.code)) continue;
+      if (_isHostInviteActive(entry.code)) continue;
       final current = _sessions[entry.code];
       if (current != null && current.isActiveOrConnecting) continue;
       entry.attempt = 0;
@@ -581,6 +606,7 @@ class InternetP2PService {
     final digits = normalizeNumericCode(code);
     if (!isValidNumericConnectCode(digits)) return;
     _manuallyRemovedCodes.remove(digits);
+    if (_isHostInviteActive(digits)) return;
     final current = _sessions[digits];
     if (current != null && current.isActiveOrConnecting) return;
     final entry = _reconnectQueue.putIfAbsent(
@@ -602,10 +628,11 @@ class InternetP2PService {
     final code = _codeFromPeerIp(peerIp);
     if (code == null) return;
     _reconnectQueue.remove(code)?.cancelTimer();
-    if (_activeHostCode == code) {
-      _activeInviteToken++;
-      _activeHostCode = null;
-    }
+    _inviteTokensByCode[code] = (_inviteTokensByCode[code] ?? 0) + 1;
+    _pollingHostCodes.remove(code);
+    _answerStreamsByCode.remove(code)?.close(force: true);
+    final pending = _pendingOffersByCode.remove(code);
+    if (pending != null) await pending.dispose();
     await _closePeerSession(code);
   }
 
@@ -627,19 +654,43 @@ class InternetP2PService {
   static const _ntfyBaseUrl = 'https://ntfy.sh';
 
   String _selfName = 'BeamDrop';
-  _WebRtcPeerSession? _pendingOfferSession;
-  int _activeInviteToken = 0;
-  String? _activeHostCode;
+  String? _lastHostCode;
+  final Map<String, _WebRtcPeerSession> _pendingOffersByCode = {};
+  final Map<String, HttpClient> _answerStreamsByCode = {};
+  final Map<String, int> _inviteTokensByCode = {};
+  final Set<String> _pollingHostCodes = {};
+  DateTime? _rateLimitedUntil;
   final Map<String, _WebRtcPeerSession> _sessions = {};
   final Map<String, _ReconnectEntry> _reconnectQueue = {};
   final Set<String> _manuallyRemovedCodes = {};
   final Set<String> _processedOfferIds = {};
   final Set<String> _processedAnswerIds = {};
   final Map<String, List<_QueuedOutboundChat>> _queuedChats = {};
+  final Map<String, Map<String, _QueuedOutboundChat>> _unackedChats = {};
 
-  bool get hasPendingInvite => _pendingOfferSession != null;
-  String? get activeHostCode => _activeHostCode;
+  bool get hasPendingInvite => _pendingOffersByCode.isNotEmpty;
+  String? get activeHostCode => _lastHostCode;
   int get reconnectQueueCount => _reconnectQueue.length;
+
+  int get _remainingRateLimitSeconds {
+    final until = _rateLimitedUntil;
+    if (until == null) return 0;
+    final rem = until.difference(DateTime.now()).inSeconds;
+    return rem > 0 ? rem : 0;
+  }
+
+  void _recordRateLimit(HttpHeaders? headers, {int defaultSeconds = 45}) {
+    var waitSec = defaultSeconds;
+    final retryAfter = headers?.value('retry-after');
+    if (retryAfter != null) {
+      final parsed = int.tryParse(retryAfter.trim());
+      if (parsed != null && parsed > 0) {
+        waitSec = parsed.clamp(10, 300);
+      }
+    }
+    _rateLimitedUntil = DateTime.now().add(Duration(seconds: waitSec));
+    debugPrint('[P2P] ntfy.sh HTTP 429 — backing off for ${waitSec}s');
+  }
 
   static int reconnectBackoffSeconds(int attempt) {
     return switch (attempt) {
@@ -663,6 +714,10 @@ class InternetP2PService {
   }
 
   Future<void> _publishSignal(String topic, String payload) async {
+    final rem = _remainingRateLimitSeconds;
+    if (rem > 0) {
+      throw HttpException('Relay rate-limited. Retrying in ${rem}s.');
+    }
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final uri = Uri.parse('$_ntfyBaseUrl/$topic');
@@ -674,6 +729,10 @@ class InternetP2PService {
       req.add(bodyBytes);
       final resp = await req.close();
       final respBody = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 429) {
+        _recordRateLimit(resp.headers);
+        throw HttpException('Relay rate-limited (HTTP 429). Retrying shortly.');
+      }
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         final detail = respBody.trim();
         throw HttpException(
@@ -695,96 +754,177 @@ class InternetP2PService {
     return sha256.convert(utf8.encode(msg)).toString().substring(0, 16);
   }
 
-  Future<Set<String>> _fetchSignalIds(
-    String topic,
-    String expectedPrefix,
-  ) async {
-    final ids = <String>{};
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
-    try {
-      final uri = Uri.parse('$_ntfyBaseUrl/$topic/json?poll=1&since=10m');
-      final req = await client.getUrl(uri);
-      final resp = await req.close();
-      if (resp.statusCode == 200) {
-        final body = await resp.transform(utf8.decoder).join();
-        for (final rawLine in body.split('\n')) {
-          final line = rawLine.trim();
-          if (line.isEmpty) continue;
-          try {
-            final obj = jsonDecode(line) as Map<String, dynamic>;
-            if (obj['event'] == 'message') {
-              final msg = (obj['message'] as String?)?.trim() ?? '';
-              if (msg.startsWith(expectedPrefix) ||
-                  (expectedPrefix == 'BD2O:' && msg.startsWith('BD1O:')) ||
-                  (expectedPrefix == 'BD2A:' && msg.startsWith('BD1A:'))) {
-                ids.add(_signalIdFromJson(obj, msg));
-              }
-            }
-          } catch (_) {}
-        }
-      } else {
-        await resp.drain<void>();
-      }
-    } catch (_) {
-      // Best-effort snapshot; ignore transient network errors.
-    } finally {
-      client.close(force: true);
-    }
-    return ids;
+  bool _matchesSignalPrefix(String msg, String expectedPrefix) =>
+      msg.startsWith(expectedPrefix) ||
+      (expectedPrefix == 'BD2O:' && msg.startsWith('BD1O:')) ||
+      (expectedPrefix == 'BD2A:' && msg.startsWith('BD1A:'));
+
+  static String _newSessionId() {
+    final rng = Random.secure();
+    final nonce = rng.nextInt(0xFFFFFF).toRadixString(16).padLeft(6, '0');
+    return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-$nonce';
   }
 
-  Future<({String id, String message})?> _pollLatestSignal(
+  /// Opens a single long-lived NDJSON stream to `ntfy.sh/$topic/json` instead
+  /// of polling every 1.5s, cutting HTTP requests by ~40x and receiving signals
+  /// immediately. Pass [since] = null for live-only (no stale replay).
+  /// When [expectedSessionId] is provided, answers for older offers are skipped.
+  Future<({String id, String message})?> _streamLatestSignal(
     String topic,
     String expectedPrefix, {
     required Duration timeout,
     required bool Function() isCancelled,
+    String? since,
+    String? expectedSessionId,
     Set<String> excludeIds = const {},
+    Future<void> Function()? onStreamReady,
+    String? hostStreamCode,
   }) async {
     final deadline = DateTime.now().add(timeout);
+    var readyFired = false;
+
     while (!isCancelled() && DateTime.now().isBefore(deadline)) {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
-      try {
-        final uri = Uri.parse('$_ntfyBaseUrl/$topic/json?poll=1&since=10m');
-        final req = await client.getUrl(uri);
-        final resp = await req.close();
-        if (resp.statusCode == 200) {
-          final body = await resp.transform(utf8.decoder).join();
-          final lines = body.split('\n');
-          for (var i = lines.length - 1; i >= 0; i--) {
-            final line = lines[i].trim();
-            if (line.isEmpty) continue;
-            try {
-              final obj = jsonDecode(line) as Map<String, dynamic>;
-              if (obj['event'] == 'message') {
-                final msg = (obj['message'] as String?)?.trim() ?? '';
-                if (msg.startsWith(expectedPrefix) ||
-                    (expectedPrefix == 'BD2O:' && msg.startsWith('BD1O:')) ||
-                    (expectedPrefix == 'BD2A:' && msg.startsWith('BD1A:'))) {
-                  final id = _signalIdFromJson(obj, msg);
-                  if (excludeIds.contains(id)) continue;
-                  return (id: id, message: msg);
-                }
-              }
-            } catch (_) {}
-          }
-        } else {
-          await resp.drain<void>();
+      final rem = _remainingRateLimitSeconds;
+      if (rem > 0) {
+        if (!readyFired && onStreamReady != null) {
+          readyFired = true;
+          await onStreamReady();
         }
+        await Future<void>.delayed(Duration(seconds: rem.clamp(1, 15)));
+        continue;
+      }
+
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      if (hostStreamCode != null) {
+        _answerStreamsByCode.remove(hostStreamCode)?.close(force: true);
+        _answerStreamsByCode[hostStreamCode] = client;
+      }
+      Timer? timeoutTimer;
+      try {
+        final query = since != null && since.isNotEmpty ? '?since=$since' : '';
+        final uri = Uri.parse('$_ntfyBaseUrl/$topic/json$query');
+        final req = await client.getUrl(uri);
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        timeoutTimer = Timer(remaining, () => client.close(force: true));
+
+        final resp = await req.close();
+        if (resp.statusCode == 429) {
+          _recordRateLimit(resp.headers);
+          await resp.drain<void>();
+          continue;
+        }
+        if (resp.statusCode != 200) {
+          await resp.drain<void>();
+          await Future<void>.delayed(const Duration(seconds: 4));
+          continue;
+        }
+
+        // For live-only host streams, wait for `open` event (or immediate
+        // HTTP 200 line) before publishing the offer so zero answers are missed.
+        final lines = resp.transform(utf8.decoder).transform(const LineSplitter());
+        ({String id, String message})? match;
+        await for (final rawLine in lines) {
+          if (isCancelled()) break;
+          final line = rawLine.trim();
+          if (line.isEmpty) continue;
+          try {
+            final obj = jsonDecode(line) as Map<String, dynamic>;
+            final event = obj['event'];
+            if (event == 'open' && !readyFired && onStreamReady != null) {
+              readyFired = true;
+              await onStreamReady();
+            } else if (event == 'message') {
+              final msg = (obj['message'] as String?)?.trim() ?? '';
+              if (_matchesSignalPrefix(msg, expectedPrefix)) {
+                final id = _signalIdFromJson(obj, msg);
+                if (excludeIds.contains(id)) continue;
+                if (expectedSessionId != null && expectedSessionId.isNotEmpty) {
+                  final decoded = WebRtcSignalPacket.decode(msg);
+                  if (decoded?.sessionId != expectedSessionId) {
+                    debugPrint(
+                      '[P2P] Ignoring stale answer $id (got si=${decoded?.sessionId}, want $expectedSessionId)',
+                    );
+                    continue;
+                  }
+                }
+                match = (id: id, message: msg);
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+        if (match != null) return match;
       } catch (_) {
-        // Transient network hiccup; retry until deadline.
+        // Transient stream drop or deadline timeout.
       } finally {
+        timeoutTimer?.cancel();
+        if (hostStreamCode != null &&
+            identical(_answerStreamsByCode[hostStreamCode], client)) {
+          _answerStreamsByCode.remove(hostStreamCode);
+        }
         client.close(force: true);
       }
-      if (!isCancelled()) {
-        await Future<void>.delayed(const Duration(milliseconds: 1500));
+
+      if (!isCancelled() && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(seconds: 3));
       }
+    }
+    return null;
+  }
+
+  /// Fetches only the single newest cached signal in the last 2 minutes
+  /// (one lightweight HTTP GET), avoiding stale oldest-first replay.
+  Future<({String id, String message})?> _fetchNewestCachedSignal(
+    String topic,
+    String expectedPrefix, {
+    Set<String> excludeIds = const {},
+  }) async {
+    if (_remainingRateLimitSeconds > 0) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final uri = Uri.parse('$_ntfyBaseUrl/$topic/json?poll=1&since=2m');
+      final req = await client.getUrl(uri);
+      final resp = await req.close();
+      if (resp.statusCode == 429) {
+        _recordRateLimit(resp.headers);
+        await resp.drain<void>();
+        return null;
+      }
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final lines = body.split('\n');
+      for (var i = lines.length - 1; i >= 0; i--) {
+        final line = lines[i].trim();
+        if (line.isEmpty) continue;
+        try {
+          final obj = jsonDecode(line) as Map<String, dynamic>;
+          if (obj['event'] == 'message') {
+            final msg = (obj['message'] as String?)?.trim() ?? '';
+            if (_matchesSignalPrefix(msg, expectedPrefix)) {
+              final id = _signalIdFromJson(obj, msg);
+              if (!excludeIds.contains(id)) {
+                return (id: id, message: msg);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    } catch (_) {
+      // Caller will fall back to live-only stream.
+    } finally {
+      client.close(force: true);
     }
     return null;
   }
 
   /// Publishes a compact WebRTC offer under the persistent [fixedCode] (8 digits)
   /// so the code never changes unless the user explicitly clicks "New Code".
-  /// Automatically restarts polling when idle or after transient failures.
+  /// Opens a single live NDJSON stream first so stale answers are never replayed
+  /// and HTTP request usage stays minimal.
   Future<String> startNumericInvite({
     required String fixedCode,
     required String selfName,
@@ -801,11 +941,12 @@ class InternetP2PService {
       debugPrint('[P2P] Host skip reconnect for $codeToUse (already active/connecting)');
       return codeToUse;
     }
-    _activeHostCode = codeToUse;
+    _lastHostCode = codeToUse;
     _reconnectQueue[codeToUse]?.cancelTimer();
 
-    final token = ++_activeInviteToken;
-    bool isCancelled() => token != _activeInviteToken;
+    final token = (_inviteTokensByCode[codeToUse] ?? 0) + 1;
+    _inviteTokensByCode[codeToUse] = token;
+    bool isCancelled() => _inviteTokensByCode[codeToUse] != token;
 
     final entry = _reconnectQueue.putIfAbsent(
       codeToUse,
@@ -823,100 +964,148 @@ class InternetP2PService {
       return codeToUse;
     }
 
-    onStatus('Publishing invite...');
-    // Snapshot any older answers on the topic before publishing our new offer so
-    // stale answers from previous sessions are never replayed.
-    final answerTopic = topicForCode(codeToUse, 'answer');
-    final existingAnswerIds = await _fetchSignalIds(answerTopic, _answerPrefix);
-    _processedAnswerIds.addAll(existingAnswerIds);
-    if (isCancelled()) return codeToUse;
+    final rem = _remainingRateLimitSeconds;
+    if (rem > 0) {
+      onStatus('Relay busy — retrying in ${rem}s...');
+      _scheduleReconnect(codeToUse, name: entry.name, isHost: true);
+      return codeToUse;
+    }
 
+    onStatus('Publishing invite...');
+    final answerTopic = topicForCode(codeToUse, 'answer');
+    final offerTopic = topicForCode(codeToUse, 'offer');
+
+    var currentSessionId = _newSessionId();
     final offerCode = await createOfferInvite(
       selfCode: codeToUse,
       selfName: selfName,
       exactSdp: true,
+      sessionId: currentSessionId,
     );
     if (isCancelled()) return codeToUse;
 
-    await _publishSignal(topicForCode(codeToUse, 'offer'), offerCode);
-    if (isCancelled()) return codeToUse;
-    debugPrint('[P2P] Host published fresh offer for $codeToUse (ignored ${existingAnswerIds.length} old answers)');
-
-    onStatus('Waiting for peer to enter code...');
+    final publishedCompleter = Completer<void>();
+    _pollingHostCodes.add(codeToUse);
     unawaited(() async {
-      while (!isCancelled()) {
-        if (!_hasInternet) {
-          onStatus('Waiting for internet connection...');
-          _notifyWaitingForNetwork(codeToUse, entry.name);
-          return;
-        }
-        try {
-          if (_sessions[codeToUse]?.isActiveOrConnecting ?? false) {
-            debugPrint('[P2P] Host stopping answer poll for $codeToUse (session active)');
-            return;
-          }
-          final answer = await _pollLatestSignal(
-            answerTopic,
-            _answerPrefix,
-            timeout: const Duration(minutes: 2),
-            isCancelled: () => isCancelled() || !_hasInternet,
-            excludeIds: _processedAnswerIds,
-          );
-          if (isCancelled()) return;
+      try {
+        while (!isCancelled()) {
           if (!_hasInternet) {
+            if (!publishedCompleter.isCompleted) publishedCompleter.complete();
             onStatus('Waiting for internet connection...');
             _notifyWaitingForNetwork(codeToUse, entry.name);
             return;
           }
-          if (_sessions[codeToUse]?.isActiveOrConnecting ?? false) {
-            debugPrint('[P2P] Host stopping answer poll for $codeToUse after poll (session active)');
-            return;
-          }
-          if (answer == null) {
-            onStatus('Still waiting on same code...');
-            final refreshedOffer = await createOfferInvite(
-              selfCode: codeToUse,
-              selfName: selfName,
-              exactSdp: true,
-            );
-            if (!isCancelled()) {
-              await _publishSignal(
-                topicForCode(codeToUse, 'offer'),
-                refreshedOffer,
-              );
-              debugPrint('[P2P] Host refreshed offer for $codeToUse');
+          try {
+            if (_sessions[codeToUse]?.isActiveOrConnecting ?? false) {
+              if (!publishedCompleter.isCompleted) publishedCompleter.complete();
+              debugPrint('[P2P] Host stopping answer stream for $codeToUse (session active)');
+              return;
             }
-            continue;
-          }
-          _processedAnswerIds.add(answer.id);
-          debugPrint('[P2P] Host received fresh answer ${answer.id} for $codeToUse');
-          onStatus('Peer found! Connecting...');
-          final packet = WebRtcSignalPacket.decode(answer.message);
-          if (packet != null) {
-            onPeerEndpointInfo?.call(
-              code: codeToUse,
-              name: packet.name,
-              deviceId: packet.deviceId,
-              localIp: packet.localIp,
-              localPort: packet.localPort,
-              internetCode: packet.internetCode ?? codeToUse,
-              isHost: true,
+            var currentOffer = offerCode;
+            final answer = await _streamLatestSignal(
+              answerTopic,
+              _answerPrefix,
+              timeout: const Duration(minutes: 5),
+              isCancelled: () => isCancelled() || !_hasInternet,
+              since: null, // Live-only: zero stale answers replayed!
+              expectedSessionId: currentSessionId,
+              excludeIds: _processedAnswerIds,
+              hostStreamCode: codeToUse,
+              onStreamReady: () async {
+                if (isCancelled()) {
+                  if (!publishedCompleter.isCompleted) {
+                    publishedCompleter.complete();
+                  }
+                  return;
+                }
+                try {
+                  await _publishSignal(offerTopic, currentOffer);
+                  debugPrint('[P2P] Host published fresh offer for $codeToUse (si=$currentSessionId)');
+                  if (!publishedCompleter.isCompleted) {
+                    publishedCompleter.complete();
+                  }
+                  onStatus('Waiting for peer to enter code...');
+                } catch (e) {
+                  if (!publishedCompleter.isCompleted) {
+                    publishedCompleter.completeError(e);
+                  }
+                  rethrow;
+                }
+              },
             );
+            if (!publishedCompleter.isCompleted) publishedCompleter.complete();
+            if (isCancelled()) return;
+            if (!_hasInternet) {
+              onStatus('Waiting for internet connection...');
+              _notifyWaitingForNetwork(codeToUse, entry.name);
+              return;
+            }
+            if (_sessions[codeToUse]?.isActiveOrConnecting ?? false) {
+              return;
+            }
+            if (answer == null) {
+              onStatus('Still waiting on same code...');
+              currentSessionId = _newSessionId();
+              currentOffer = await createOfferInvite(
+                selfCode: codeToUse,
+                selfName: selfName,
+                exactSdp: true,
+                sessionId: currentSessionId,
+              );
+              continue;
+            }
+            _processedAnswerIds.add(answer.id);
+            debugPrint('[P2P] Host received fresh answer ${answer.id} for $codeToUse');
+            onStatus('Peer found! Connecting...');
+            final packet = WebRtcSignalPacket.decode(answer.message);
+            if (packet != null) {
+              onPeerEndpointInfo?.call(
+                code: codeToUse,
+                name: packet.name,
+                deviceId: packet.deviceId,
+                localIp: packet.localIp,
+                localPort: packet.localPort,
+                // Always keep the shared rendezvous code for this pair so the
+                // host never switches onto the joiner's unrelated personal code.
+                internetCode: codeToUse,
+                isHost: true,
+              );
+            }
+            await completeOfferWithAnswer(answer.message);
+            if (!isCancelled()) {
+              onConnected(packet?.name ?? 'Internet Peer');
+            }
+            return;
+          } catch (e) {
+            if (!publishedCompleter.isCompleted) {
+              publishedCompleter.completeError(e);
+              return;
+            }
+            if (isCancelled()) return;
+            debugPrint('[P2P] Host stream/answer error for $codeToUse: $e');
+            final waitSec = _remainingRateLimitSeconds > 0
+                ? _remainingRateLimitSeconds
+                : 8;
+            onStatus(
+              _remainingRateLimitSeconds > 0
+                  ? 'Relay busy — retrying in ${waitSec}s...'
+                  : 'Retrying connection on same code...',
+            );
+            await Future<void>.delayed(Duration(seconds: waitSec));
           }
-          await completeOfferWithAnswer(answer.message);
-          if (!isCancelled()) {
-            onConnected(packet?.name ?? 'Internet Peer');
-          }
-          return;
-        } catch (e) {
-          if (isCancelled()) return;
-          debugPrint('[P2P] Host poll/answer error for $codeToUse: $e');
-          onStatus('Retrying connection on same code...');
-          await Future<void>.delayed(const Duration(seconds: 4));
+        }
+      } finally {
+        if (!publishedCompleter.isCompleted) publishedCompleter.complete();
+        if (!isCancelled()) {
+          _pollingHostCodes.remove(codeToUse);
         }
       }
     }());
 
+    await publishedCompleter.future.timeout(
+      const Duration(seconds: 15),
+      onTimeout: () {},
+    );
     return codeToUse;
   }
 
@@ -955,16 +1144,30 @@ class InternetP2PService {
       _notifyWaitingForNetwork(digits, entry.name);
       throw Exception('No internet connection — waiting to reconnect.');
     }
+    final rem = _remainingRateLimitSeconds;
+    if (rem > 0) {
+      onStatus('Relay busy — retrying in ${rem}s...');
+      throw Exception('Relay rate-limited. Retrying in ${rem}s.');
+    }
 
     onStatus('Looking up code ${formatNumericCode(digits)}...');
-    final offer = await _pollLatestSignal(
-      topicForCode(digits, 'offer'),
+    final offerTopic = topicForCode(digits, 'offer');
+    // Check for the NEWEST cached offer first (reverse order), avoiding
+    // ntfy's oldest-first replay from handing us a stale offer.
+    var offer = await _fetchNewestCachedSignal(
+      offerTopic,
       _invitePrefix,
-      timeout: const Duration(seconds: 25),
+      excludeIds: isReconnect ? _processedOfferIds : const {},
+    );
+    offer ??= await _streamLatestSignal(
+      offerTopic,
+      _invitePrefix,
+      timeout: const Duration(seconds: 30),
       isCancelled: () =>
           !_hasInternet ||
           _manuallyRemovedCodes.contains(digits) ||
           (isReconnect && (_sessions[digits]?.isActiveOrConnecting ?? false)),
+      since: null, // Live-only: wait for the host's next fresh offer.
       excludeIds: isReconnect ? _processedOfferIds : const {},
     );
     if (_manuallyRemovedCodes.contains(digits) ||
@@ -1037,16 +1240,26 @@ class InternetP2PService {
     onStatus('Connecting over WebRTC...');
   }
 
-  Future<void> cancelPendingInvite() async {
-    _activeInviteToken++;
-    final hostCode = _activeHostCode;
-    _activeHostCode = null;
-    if (hostCode != null) {
-      _reconnectQueue.remove(hostCode)?.timer?.cancel();
-    }
-    if (_pendingOfferSession != null) {
-      await _pendingOfferSession!.dispose();
-      _pendingOfferSession = null;
+  Future<void> cancelPendingInvite([String? code]) async {
+    final targetCode = code != null ? normalizePairCode(code) : _lastHostCode;
+    if (targetCode != null) {
+      _inviteTokensByCode[targetCode] =
+          (_inviteTokensByCode[targetCode] ?? 0) + 1;
+      _pollingHostCodes.remove(targetCode);
+      _answerStreamsByCode.remove(targetCode)?.close(force: true);
+      _reconnectQueue.remove(targetCode)?.timer?.cancel();
+      final pending = _pendingOffersByCode.remove(targetCode);
+      if (pending != null) await pending.dispose();
+      if (_lastHostCode == targetCode) _lastHostCode = null;
+    } else {
+      for (final c in _pendingOffersByCode.keys.toList()) {
+        _inviteTokensByCode[c] = (_inviteTokensByCode[c] ?? 0) + 1;
+        _pollingHostCodes.remove(c);
+        _answerStreamsByCode.remove(c)?.close(force: true);
+        _reconnectQueue.remove(c)?.timer?.cancel();
+        await _pendingOffersByCode.remove(c)?.dispose();
+      }
+      _lastHostCode = null;
     }
   }
 
@@ -1080,11 +1293,15 @@ class InternetP2PService {
     required String selfCode,
     required String selfName,
     bool exactSdp = false,
+    String? sessionId,
   }) async {
     _selfName = selfName;
-    if (_pendingOfferSession != null) {
-      await _pendingOfferSession!.dispose();
-      _pendingOfferSession = null;
+    final key = normalizePairCode(selfCode).isNotEmpty
+        ? normalizePairCode(selfCode)
+        : 'PENDING';
+    final previous = _pendingOffersByCode.remove(key);
+    if (previous != null) {
+      await previous.dispose();
     }
 
     final pc = await createPeerConnection(_iceConfig);
@@ -1115,13 +1332,12 @@ class InternetP2PService {
       }
     };
 
-    const tempKey = 'PENDING';
     final session = _WebRtcPeerSession(
-      code: tempKey,
+      code: 'PENDING',
       name: 'Internet Peer',
       pc: pc,
     );
-    _pendingOfferSession = session;
+    _pendingOffersByCode[key] = session;
 
     final init = RTCDataChannelInit()..ordered = true;
     final channel = await pc.createDataChannel('beamdrop', init);
@@ -1151,6 +1367,7 @@ class InternetP2PService {
       localIp: ep?.localIp,
       localPort: ep?.localPort,
       internetCode: ep?.internetCode,
+      sessionId: sessionId,
     );
     return exactSdp ? packet.encodeExact() : packet.encode();
   }
@@ -1237,6 +1454,7 @@ class InternetP2PService {
       localIp: ep?.localIp,
       localPort: ep?.localPort,
       internetCode: ep?.internetCode,
+      sessionId: packet.sessionId,
     );
     return exactSdp ? response.encodeExact() : response.encode();
   }
@@ -1244,16 +1462,23 @@ class InternetP2PService {
   /// Completes a pending invite created by [createOfferInvite] using the
   /// peer's `BD1A:...` answer code.
   Future<void> completeOfferWithAnswer(String answerCode) async {
-    final pending = _pendingOfferSession;
-    if (pending == null) {
-      throw StateError('Create an invite code first before pasting an answer.');
-    }
     final packet = WebRtcSignalPacket.decode(answerCode);
     if (packet == null || packet.kind != 'answer') {
       throw const FormatException('Invalid answer code. Expected a BD1A: code.');
     }
+    final pending = _pendingOffersByCode.remove(packet.code) ??
+        (_lastHostCode != null
+            ? _pendingOffersByCode.remove(_lastHostCode)
+            : null) ??
+        (_pendingOffersByCode.isNotEmpty
+            ? _pendingOffersByCode.remove(_pendingOffersByCode.keys.first)
+            : null);
+    if (pending == null) {
+      throw StateError('Create an invite code first before pasting an answer.');
+    }
 
-    _pendingOfferSession = null;
+    _pollingHostCodes.remove(packet.code);
+    _answerStreamsByCode.remove(packet.code)?.close(force: true);
     _reconnectQueue[packet.code]?.cancelTimer();
     await _closePeerSession(packet.code);
 
@@ -1295,8 +1520,12 @@ class InternetP2PService {
   bool _isCurrentSession(_WebRtcPeerSession session) =>
       !session.disposed && identical(_sessions[session.code], session);
 
-  void _markSessionConnected(_WebRtcPeerSession session) {
+  void _markSessionConnected(
+    _WebRtcPeerSession session, {
+    bool fromIncomingFrame = false,
+  }) {
     if (!_isCurrentSession(session)) return;
+    if (!fromIncomingFrame && !session.isIceHealthy) return;
     session.disconnectGraceTimer?.cancel();
     session.disconnectGraceTimer = null;
     final wasOpen = session.isOpen;
@@ -1445,7 +1674,7 @@ class InternetP2PService {
     _scheduleReconnect(
       code,
       name: session.name,
-      isHost: _activeHostCode == code,
+      isHost: _pollingHostCodes.contains(code) || _lastHostCode == code,
       force: true,
     );
   }
@@ -1465,7 +1694,7 @@ class InternetP2PService {
       () => _ReconnectEntry(
         code: code,
         name: name ?? formatNumericCode(code),
-        isHost: isHost ?? (_activeHostCode == code),
+        isHost: isHost ?? (_pollingHostCodes.contains(code) || _lastHostCode == code),
       ),
     );
     if (name != null && name.isNotEmpty) existing.name = name;
@@ -1477,8 +1706,11 @@ class InternetP2PService {
     }
     if (existing.timer != null || existing.inFlight) return;
 
-    final delaySec = immediate ? 0 : reconnectBackoffSeconds(existing.attempt);
-    if (!immediate) {
+    final rateLimitWait = _remainingRateLimitSeconds;
+    final delaySec = rateLimitWait > 0
+        ? rateLimitWait
+        : (immediate ? 0 : reconnectBackoffSeconds(existing.attempt));
+    if (!immediate && rateLimitWait <= 0) {
       existing.attempt = (existing.attempt + 1).clamp(0, 6);
     }
     debugPrint('[P2P] Scheduling reconnect for $code in ${delaySec}s (isHost=${existing.isHost}, attempt=${existing.attempt})');
@@ -1495,6 +1727,7 @@ class InternetP2PService {
         return;
       }
       if (current != null &&
+          current.isIceHealthy &&
           current.channel?.state == RTCDataChannelState.RTCDataChannelOpen) {
         _markSessionConnected(current);
         return;
@@ -1533,13 +1766,32 @@ class InternetP2PService {
 
   Future<void> _flushQueuedMessages(_WebRtcPeerSession session) async {
     final peerIp = peerIpForCode(session.code);
+    if (session.channel == null || !session.isOpen) return;
+
+    final toSend = <_QueuedOutboundChat>[];
+    final seenIds = <String>{};
+
     final pending = _queuedChats.remove(peerIp);
-    if (pending == null || pending.isEmpty || session.channel == null) return;
-    for (final item in pending) {
+    if (pending != null) {
+      for (final item in pending) {
+        if (seenIds.add(item.messageId)) toSend.add(item);
+      }
+    }
+    final unacked = _unackedChats[peerIp];
+    if (unacked != null) {
+      for (final item in unacked.values) {
+        if (seenIds.add(item.messageId)) toSend.add(item);
+      }
+    }
+    if (toSend.isEmpty) return;
+
+    debugPrint('[P2P] Flushing ${toSend.length} queued/unacked message(s) to $peerIp');
+    for (final item in toSend) {
       try {
         await session.channel!.send(
           RTCDataChannelMessage(jsonEncode(item.payload)),
         );
+        _unackedChats.putIfAbsent(peerIp, () => {})[item.messageId] = item;
         onChatAck(peerIp, item.messageId, 'sent');
       } catch (_) {
         _queuedChats.putIfAbsent(peerIp, () => []).add(item);
@@ -1549,15 +1801,24 @@ class InternetP2PService {
   }
 
   Future<void> disconnectAll() async {
-    _activeInviteToken++;
+    for (final c in _inviteTokensByCode.keys.toList()) {
+      _inviteTokensByCode[c] = (_inviteTokensByCode[c] ?? 0) + 1;
+    }
+    _pollingHostCodes.clear();
+    for (final client in _answerStreamsByCode.values) {
+      client.close(force: true);
+    }
+    _answerStreamsByCode.clear();
     for (final entry in _reconnectQueue.values) {
       entry.timer?.cancel();
     }
     _reconnectQueue.clear();
     _queuedChats.clear();
-    if (_pendingOfferSession != null) {
-      await _pendingOfferSession!.dispose();
-      _pendingOfferSession = null;
+    _unackedChats.clear();
+    final pendingList = _pendingOffersByCode.values.toList();
+    _pendingOffersByCode.clear();
+    for (final pending in pendingList) {
+      await pending.dispose();
     }
     final active = _sessions.values.toList();
     _sessions.clear();
@@ -1573,10 +1834,12 @@ class InternetP2PService {
       _manuallyRemovedCodes.add(code);
       _reconnectQueue.remove(code)?.timer?.cancel();
       _queuedChats.remove(peerIp);
-      if (_activeHostCode == code) {
-        _activeInviteToken++;
-        _activeHostCode = null;
-      }
+      _unackedChats.remove(peerIp);
+      _inviteTokensByCode[code] = (_inviteTokensByCode[code] ?? 0) + 1;
+      _pollingHostCodes.remove(code);
+      _answerStreamsByCode.remove(code)?.close(force: true);
+      await _pendingOffersByCode.remove(code)?.dispose();
+      if (_lastHostCode == code) _lastHostCode = null;
       await _closePeerSession(code);
     }
   }
@@ -1608,14 +1871,17 @@ class InternetP2PService {
       if (groupMembers != null && groupMembers.isNotEmpty)
         'groupMembers': groupMembers.map((m) => m.toMap()).toList(),
     };
+    final queuedItem = _QueuedOutboundChat(messageId: messageId, payload: payload);
     final session = _sessionFor(peerIp);
     final code = _codeFromPeerIp(peerIp);
-    if (session == null || !session.isOpen || session.channel == null) {
+    if (session == null ||
+        !session.isOpen ||
+        !session.isIceHealthy ||
+        session.channel == null) {
       if (code != null &&
           (_sessions.containsKey(code) || _reconnectQueue.containsKey(code))) {
-        _queuedChats
-            .putIfAbsent(peerIp, () => [])
-            .add(_QueuedOutboundChat(messageId: messageId, payload: payload));
+        _queuedChats.putIfAbsent(peerIp, () => []).add(queuedItem);
+        _unackedChats.putIfAbsent(peerIp, () => {})[messageId] = queuedItem;
         return (ok: true, status: 'sending', error: null);
       }
       return (
@@ -1624,13 +1890,14 @@ class InternetP2PService {
         error: 'Internet peer is not connected',
       );
     }
+    // Always track as unacked until the remote replies with chat_ack / chat_read,
+    // so messages sent right before a disconnect are automatically resent after reconnect.
+    _unackedChats.putIfAbsent(peerIp, () => {})[messageId] = queuedItem;
     try {
       await session.channel!.send(RTCDataChannelMessage(jsonEncode(payload)));
       return (ok: true, status: 'sent', error: null);
     } catch (_) {
-      _queuedChats
-          .putIfAbsent(peerIp, () => [])
-          .add(_QueuedOutboundChat(messageId: messageId, payload: payload));
+      _queuedChats.putIfAbsent(peerIp, () => []).add(queuedItem);
       _queueReconnect(session);
       return (ok: true, status: 'sending', error: null);
     }
@@ -1852,7 +2119,7 @@ class InternetP2PService {
   ) async {
     // Receiving any frame proves the DataChannel is live on this side.
     if (!session.isOpen) {
-      _markSessionConnected(session);
+      _markSessionConnected(session, fromIncomingFrame: true);
     }
     final peerIp = peerIpForCode(session.code);
     if (message.isBinary) {
@@ -1915,10 +2182,12 @@ class InternetP2PService {
           deviceId: (data['deviceId'] as String?)?.trim(),
           localIp: (data['localIp'] as String?)?.trim(),
           localPort: (data['localPort'] as num?)?.toInt(),
-          internetCode: (data['internetCode'] as String?)?.trim(),
-          isHost: _activeHostCode == session.code,
+          internetCode: session.code,
+          isHost: _reconnectQueue[session.code]?.isHost ??
+              (_pollingHostCodes.contains(session.code) ||
+                  _lastHostCode == session.code),
         );
-        _markSessionConnected(session);
+        _markSessionConnected(session, fromIncomingFrame: true);
         break;
       case 'chat':
         final msgId = (data['id'] as String?) ?? '';
@@ -1949,13 +2218,24 @@ class InternetP2PService {
       case 'chat_ack':
         final id = (data['id'] as String?) ?? '';
         final status = (data['status'] as String?) ?? 'received';
-        if (id.isNotEmpty) onChatAck(peerIp, id, status);
+        if (id.isNotEmpty) {
+          _unackedChats[peerIp]?.remove(id);
+          onChatAck(peerIp, id, status);
+        }
         break;
       case 'chat_read':
         final ids = ((data['messageIds'] as List<dynamic>?) ?? const [])
             .whereType<String>()
             .toList();
-        if (ids.isNotEmpty) onChatRead(peerIp, ids);
+        if (ids.isNotEmpty) {
+          final unacked = _unackedChats[peerIp];
+          if (unacked != null) {
+            for (final id in ids) {
+              unacked.remove(id);
+            }
+          }
+          onChatRead(peerIp, ids);
+        }
         break;
       case 'chat_typing':
         onChatTyping(
