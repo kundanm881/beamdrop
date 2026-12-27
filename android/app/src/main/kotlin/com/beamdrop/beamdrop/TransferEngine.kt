@@ -1,0 +1,921 @@
+package com.beamdrop.beamdrop
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.SystemClock
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import com.beamdrop.beamdrop.BeamProtocol.toHexString
+
+class TransferEngine(
+    private val context: Context,
+    private val prefs: SharedPreferences,
+    private val appBrowser: AppBrowserManager,
+    private val deviceId: String,
+    private var deviceName: String,
+    private val onEvent: (String, Map<String, Any?>) -> Unit,
+    private val onTransferStateActive: (Boolean) -> Unit
+) {
+    private val executor = Executors.newCachedThreadPool()
+    private val isRunning = AtomicBoolean(false)
+    private var serverSocket: ServerSocket? = null
+    var listeningPort: Int = BeamProtocol.DEFAULT_PORT
+        private set
+
+    private var autoAccept: Boolean = prefs.getBoolean(BeamProtocol.KEY_AUTO_ACCEPT, false)
+
+    private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val activeSockets = ConcurrentHashMap<String, Socket>()
+    private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
+    private val historyLock = Any()
+    private val history: MutableList<TransferRecord> =
+        TransferRecord.listFromJsonString(prefs.getString(BeamProtocol.KEY_HISTORY, null))
+
+    private class PendingApproval(
+        val latch: CountDownLatch = CountDownLatch(1),
+        val accepted: AtomicReference<Boolean?> = AtomicReference(null)
+    )
+
+    fun updateDeviceName(name: String) {
+        deviceName = name.trim().ifBlank { "BeamDrop Device" }
+    }
+
+    fun setAutoAccept(enabled: Boolean) {
+        autoAccept = enabled
+        prefs.edit().putBoolean(BeamProtocol.KEY_AUTO_ACCEPT, enabled).apply()
+    }
+
+    fun isAutoAccept(): Boolean = autoAccept
+
+    fun startServer(): Int {
+        if (isRunning.getAndSet(true)) return listeningPort
+        val socket = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(BeamProtocol.DEFAULT_PORT))
+            }
+        } catch (_: Exception) {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(0))
+            }
+        }
+        serverSocket = socket
+        listeningPort = socket.localPort
+        emitEvent("serverState", mapOf("running" to true, "port" to listeningPort))
+
+        executor.execute {
+            while (isRunning.get()) {
+                try {
+                    val client = socket.accept()
+                    executor.execute { handleIncomingConnection(client) }
+                } catch (_: Exception) {
+                    if (!isRunning.get()) break
+                }
+            }
+        }
+        return listeningPort
+    }
+
+    fun stopServer() {
+        isRunning.set(false)
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+            // Ignored
+        }
+        serverSocket = null
+        activeSockets.values.forEach {
+            try {
+                it.close()
+            } catch (_: Exception) {
+                // Ignored
+            }
+        }
+        activeSockets.clear()
+        pendingApprovals.values.forEach {
+            it.accepted.compareAndSet(null, false)
+            it.latch.countDown()
+        }
+        pendingApprovals.clear()
+        emitEvent("serverState", mapOf("running" to false, "port" to listeningPort))
+    }
+
+    fun respondToIncoming(batchId: String, accepted: Boolean) {
+        val pending = pendingApprovals.remove(batchId) ?: return
+        pending.accepted.set(accepted)
+        pending.latch.countDown()
+    }
+
+    fun cancelTransfer(batchId: String) {
+        cancelFlags[batchId]?.set(true)
+        activeSockets[batchId]?.let {
+            try {
+                it.close()
+            } catch (_: Exception) {
+                // Ignored
+            }
+        }
+        pendingApprovals.remove(batchId)?.let {
+            it.accepted.set(false)
+            it.latch.countDown()
+        }
+    }
+
+    fun sendItems(
+        targetIp: String,
+        targetPort: Int,
+        targetName: String,
+        items: List<ShareItemSpec>
+    ): String {
+        val batchId = UUID.randomUUID().toString()
+        val cancelFlag = AtomicBoolean(false)
+        cancelFlags[batchId] = cancelFlag
+
+        executor.execute {
+            var socket: Socket? = null
+            val tempFiles = mutableListOf<File>()
+            val resolvedEntries = mutableListOf<PreparedSendEntry>()
+            val totalBytes = try {
+                onTransferStateActive(true)
+                emitProgress(
+                    batchId = batchId,
+                    direction = "send",
+                    peerName = targetName,
+                    peerIp = targetIp,
+                    status = "preparing",
+                    itemName = items.firstOrNull()?.name ?: "Items",
+                    itemIndex = 0,
+                    itemCount = items.size,
+                    bytesTransferred = 0L,
+                    totalBytes = items.sumOf { maxOf(0L, it.size) },
+                    speedBps = 0L
+                )
+
+                // Prepare APKs / split APK bundles / file streams metadata
+                for (item in items) {
+                    if (cancelFlag.get()) throw CancelledException()
+                    if (item.kind == "app" && !item.packageName.isNullOrBlank()) {
+                        val prepared = appBrowser.prepareAppArchiveForSend(item.packageName)
+                        if (prepared.isTemp) tempFiles.add(prepared.file)
+                        val shareName = if (prepared.isSplitArchive && !item.name.endsWith(".apks")) {
+                            item.name.substringBeforeLast('.') + ".apks"
+                        } else if (!prepared.isSplitArchive && !item.name.endsWith(".apk")) {
+                            item.name + ".apk"
+                        } else item.name
+                        resolvedEntries.add(
+                            PreparedSendEntry(
+                                spec = item.copy(
+                                    name = BeamProtocol.sanitizeFileName(shareName),
+                                    size = prepared.file.length(),
+                                    mimeType = prepared.mimeType,
+                                    isSplitApk = prepared.isSplitArchive
+                                ),
+                                file = prepared.file,
+                                contentUri = null
+                            )
+                        )
+                    } else {
+                        val uri = Uri.parse(item.uriOrPath)
+                        val file = if (uri.scheme == "file" || uri.scheme == null) {
+                            File(uri.path ?: item.uriOrPath)
+                        } else null
+                        val actualSize = if (file != null && file.exists()) {
+                            file.length()
+                        } else {
+                            val (_, qSize) = BeamProtocol.queryUriDisplayInfo(context, uri)
+                            if (qSize > 0) qSize else item.size
+                        }
+                        resolvedEntries.add(
+                            PreparedSendEntry(
+                                spec = item.copy(size = actualSize),
+                                file = file,
+                                contentUri = if (file == null) uri else null
+                            )
+                        )
+                    }
+                }
+                resolvedEntries.sumOf { maxOf(0L, it.spec.size) }
+            } catch (e: Exception) {
+                val status = if (e is CancelledException) "cancelled" else "failed"
+                emitProgress(
+                    batchId = batchId,
+                    direction = "send",
+                    peerName = targetName,
+                    peerIp = targetIp,
+                    status = status,
+                    itemName = items.firstOrNull()?.name ?: "Items",
+                    itemIndex = 0,
+                    itemCount = items.size,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    speedBps = 0L,
+                    error = if (status == "failed") e.message ?: "Failed to prepare files" else null
+                )
+                cleanupSend(batchId, socket, tempFiles)
+                return@execute
+            }
+
+            try {
+                emitProgress(
+                    batchId = batchId,
+                    direction = "send",
+                    peerName = targetName,
+                    peerIp = targetIp,
+                    status = "connecting",
+                    itemName = resolvedEntries.firstOrNull()?.spec?.name ?: "Items",
+                    itemIndex = 0,
+                    itemCount = resolvedEntries.size,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBps = 0L
+                )
+
+                val s = Socket()
+                s.tcpNoDelay = true
+                s.soTimeout = BeamProtocol.SOCKET_READ_TIMEOUT_MS
+                s.connect(InetSocketAddress(targetIp, targetPort), BeamProtocol.SOCKET_CONNECT_TIMEOUT_MS)
+                socket = s
+                activeSockets[batchId] = s
+
+                val out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), BeamProtocol.CHUNK_SIZE))
+                val input = DataInputStream(BufferedInputStream(s.getInputStream(), BeamProtocol.CHUNK_SIZE))
+
+                val itemsArray = JSONArray()
+                resolvedEntries.forEach { itemsArray.put(it.spec.toJson()) }
+                val manifest = JSONObject().apply {
+                    put("version", BeamProtocol.PROTOCOL_VERSION)
+                    put("batchId", batchId)
+                    put("senderId", deviceId)
+                    put("senderName", deviceName)
+                    put("totalBytes", totalBytes)
+                    put("items", itemsArray)
+                }
+                writeJsonFrame(out, manifest)
+
+                emitProgress(
+                    batchId = batchId,
+                    direction = "send",
+                    peerName = targetName,
+                    peerIp = targetIp,
+                    status = "waiting_approval",
+                    itemName = resolvedEntries.firstOrNull()?.spec?.name ?: "Items",
+                    itemIndex = 0,
+                    itemCount = resolvedEntries.size,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBps = 0L
+                )
+
+                // Wait for receiver response (up to 60s via socket read timeout)
+                val response = readJsonFrame(input)
+                val accepted = response.optBoolean("accepted", false)
+                if (!accepted) {
+                    val reason = response.optString("reason", "Declined by receiver")
+                    emitProgress(
+                        batchId = batchId,
+                        direction = "send",
+                        peerName = targetName,
+                        peerIp = targetIp,
+                        status = "declined",
+                        itemName = resolvedEntries.firstOrNull()?.spec?.name ?: "Items",
+                        itemIndex = 0,
+                        itemCount = resolvedEntries.size,
+                        bytesTransferred = 0L,
+                        totalBytes = totalBytes,
+                        speedBps = 0L,
+                        error = reason
+                    )
+                    resolvedEntries.forEach { entry ->
+                        addHistory(
+                            TransferRecord(
+                                id = UUID.randomUUID().toString(),
+                                batchId = batchId,
+                                direction = "sent",
+                                peerName = targetName,
+                                peerIp = targetIp,
+                                itemName = entry.spec.name,
+                                kind = entry.spec.kind,
+                                size = entry.spec.size,
+                                mimeType = entry.spec.mimeType,
+                                savedPath = null,
+                                status = "declined",
+                                sha256 = null,
+                                verified = false,
+                                timestampMs = System.currentTimeMillis(),
+                                error = reason
+                            )
+                        )
+                    }
+                    return@execute
+                }
+
+                // Stream each item + send per-item SHA-256 trailer
+                val buffer = ByteArray(BeamProtocol.CHUNK_SIZE)
+                var globalBytes = 0L
+                val startTimeMs = SystemClock.elapsedRealtime()
+                var lastEmitMs = 0L
+
+                resolvedEntries.forEachIndexed { index, entry ->
+                    if (cancelFlag.get()) throw CancelledException()
+                    val digest = BeamProtocol.newSha256()
+                    val inputStream: InputStream = when {
+                        entry.file != null -> FileInputStream(entry.file)
+                        entry.contentUri != null -> context.contentResolver.openInputStream(entry.contentUri)
+                            ?: throw IllegalStateException("Cannot open ${entry.spec.name}")
+                        else -> throw IllegalStateException("Missing source for ${entry.spec.name}")
+                    }
+
+                    out.writeLong(entry.spec.size)
+                    var itemBytes = 0L
+                    inputStream.use { stream ->
+                        val buffered = BufferedInputStream(stream, BeamProtocol.CHUNK_SIZE)
+                        while (true) {
+                            if (cancelFlag.get()) throw CancelledException()
+                            val read = buffered.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            itemBytes += read
+                            globalBytes += read
+
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastEmitMs >= 100) {
+                                lastEmitMs = now
+                                val elapsedSec = maxOf(0.05, (now - startTimeMs) / 1000.0)
+                                val speed = (globalBytes / elapsedSec).toLong()
+                                emitProgress(
+                                    batchId = batchId,
+                                    direction = "send",
+                                    peerName = targetName,
+                                    peerIp = targetIp,
+                                    status = "transferring",
+                                    itemName = entry.spec.name,
+                                    itemIndex = index,
+                                    itemCount = resolvedEntries.size,
+                                    bytesTransferred = globalBytes,
+                                    totalBytes = maxOf(totalBytes, globalBytes),
+                                    speedBps = speed
+                                )
+                            }
+                        }
+                    }
+                    out.flush()
+                    val shaHex = digest.digest().toHexString()
+                    writeJsonFrame(out, JSONObject().apply {
+                        put("id", entry.spec.id)
+                        put("size", itemBytes)
+                        put("sha256", shaHex)
+                    })
+
+                    val ack = readJsonFrame(input)
+                    val verified = ack.optBoolean("verified", false)
+
+                    addHistory(
+                        TransferRecord(
+                            id = UUID.randomUUID().toString(),
+                            batchId = batchId,
+                            direction = "sent",
+                            peerName = targetName,
+                            peerIp = targetIp,
+                            itemName = entry.spec.name,
+                            kind = entry.spec.kind,
+                            size = itemBytes,
+                            mimeType = entry.spec.mimeType,
+                            savedPath = entry.file?.absolutePath,
+                            status = "completed",
+                            sha256 = shaHex,
+                            verified = verified,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+
+                val elapsedSec = maxOf(0.05, (SystemClock.elapsedRealtime() - startTimeMs) / 1000.0)
+                emitProgress(
+                    batchId = batchId,
+                    direction = "send",
+                    peerName = targetName,
+                    peerIp = targetIp,
+                    status = "completed",
+                    itemName = resolvedEntries.lastOrNull()?.spec?.name ?: "Items",
+                    itemIndex = resolvedEntries.size,
+                    itemCount = resolvedEntries.size,
+                    bytesTransferred = globalBytes,
+                    totalBytes = maxOf(totalBytes, globalBytes),
+                    speedBps = (globalBytes / elapsedSec).toLong(),
+                    verified = true
+                )
+            } catch (e: Exception) {
+                val cancelled = cancelFlag.get() || e is CancelledException
+                emitProgress(
+                    batchId = batchId,
+                    direction = "send",
+                    peerName = targetName,
+                    peerIp = targetIp,
+                    status = if (cancelled) "cancelled" else "failed",
+                    itemName = resolvedEntries.firstOrNull()?.spec?.name ?: "Items",
+                    itemIndex = 0,
+                    itemCount = resolvedEntries.size,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBps = 0L,
+                    error = if (cancelled) null else (e.message ?: "Transfer failed")
+                )
+            } finally {
+                cleanupSend(batchId, socket, tempFiles)
+            }
+        }
+        return batchId
+    }
+
+    private fun handleIncomingConnection(client: Socket) {
+        var batchId = UUID.randomUUID().toString()
+        var senderName = "Unknown Device"
+        val senderIp = client.inetAddress?.hostAddress ?: "0.0.0.0"
+        val cancelFlag = AtomicBoolean(false)
+
+        try {
+            client.tcpNoDelay = true
+            client.soTimeout = BeamProtocol.SOCKET_READ_TIMEOUT_MS
+            onTransferStateActive(true)
+
+            val input = DataInputStream(BufferedInputStream(client.getInputStream(), BeamProtocol.CHUNK_SIZE))
+            val out = DataOutputStream(BufferedOutputStream(client.getOutputStream(), BeamProtocol.CHUNK_SIZE))
+
+            val manifest = readJsonFrame(input)
+            batchId = manifest.optString("batchId", batchId)
+            senderName = manifest.optString("senderName", senderName)
+            val totalBytes = manifest.optLong("totalBytes", 0L)
+            val itemsJson = manifest.optJSONArray("items") ?: JSONArray()
+            val itemList = mutableListOf<IncomingItem>()
+            for (i in 0 until itemsJson.length()) {
+                val obj = itemsJson.getJSONObject(i)
+                itemList.add(
+                    IncomingItem(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        name = BeamProtocol.sanitizeFileName(obj.optString("name", "file_$i")),
+                        kind = obj.optString("kind", "file"),
+                        size = obj.optLong("size", 0L),
+                        mimeType = obj.optString("mimeType", "application/octet-stream"),
+                        packageName = if (obj.has("packageName")) obj.optString("packageName") else null,
+                        versionName = if (obj.has("versionName")) obj.optString("versionName") else null,
+                        isSplitApk = obj.optBoolean("isSplitApk", false)
+                    )
+                )
+            }
+
+            cancelFlags[batchId] = cancelFlag
+            activeSockets[batchId] = client
+
+            val accepted = if (autoAccept) {
+                true
+            } else {
+                val approval = PendingApproval()
+                pendingApprovals[batchId] = approval
+                emitEvent(
+                    "incomingRequest",
+                    mapOf(
+                        "batchId" to batchId,
+                        "senderName" to senderName,
+                        "senderIp" to senderIp,
+                        "totalBytes" to totalBytes,
+                        "items" to itemList.map { it.toMap() }
+                    )
+                )
+                val answered = approval.latch.await(55, TimeUnit.SECONDS)
+                pendingApprovals.remove(batchId)
+                answered && approval.accepted.get() == true
+            }
+
+            if (!accepted) {
+                writeJsonFrame(out, JSONObject().apply {
+                    put("accepted", false)
+                    put("reason", "Transfer declined by recipient")
+                })
+                emitProgress(
+                    batchId = batchId,
+                    direction = "receive",
+                    peerName = senderName,
+                    peerIp = senderIp,
+                    status = "declined",
+                    itemName = itemList.firstOrNull()?.name ?: "Items",
+                    itemIndex = 0,
+                    itemCount = itemList.size,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBps = 0L
+                )
+                return
+            }
+
+            writeJsonFrame(out, JSONObject().apply { put("accepted", true) })
+
+            val buffer = ByteArray(BeamProtocol.CHUNK_SIZE)
+            var globalBytes = 0L
+            val startTimeMs = SystemClock.elapsedRealtime()
+            var lastEmitMs = 0L
+            var allVerified = true
+
+            itemList.forEachIndexed { index, item ->
+                if (cancelFlag.get()) throw CancelledException()
+                val expectedSize = input.readLong()
+                val digest = BeamProtocol.newSha256()
+
+                val target = createReceiveOutputTarget(item.name, item.mimeType)
+                var receivedBytes = 0L
+                try {
+                    BufferedOutputStream(target.outputStream, BeamProtocol.CHUNK_SIZE).use { fos ->
+                        var remaining = expectedSize
+                        while (remaining > 0) {
+                            if (cancelFlag.get()) throw CancelledException()
+                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                            val read = input.read(buffer, 0, toRead)
+                            if (read < 0) throw EOFException("Connection closed unexpectedly")
+                            fos.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            remaining -= read
+                            receivedBytes += read
+                            globalBytes += read
+
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastEmitMs >= 100) {
+                                lastEmitMs = now
+                                val elapsedSec = maxOf(0.05, (now - startTimeMs) / 1000.0)
+                                emitProgress(
+                                    batchId = batchId,
+                                    direction = "receive",
+                                    peerName = senderName,
+                                    peerIp = senderIp,
+                                    status = "transferring",
+                                    itemName = item.name,
+                                    itemIndex = index,
+                                    itemCount = itemList.size,
+                                    bytesTransferred = globalBytes,
+                                    totalBytes = maxOf(totalBytes, globalBytes),
+                                    speedBps = (globalBytes / elapsedSec).toLong()
+                                )
+                            }
+                        }
+                        fos.flush()
+                    }
+                    target.commit()
+                } catch (e: Exception) {
+                    target.abort()
+                    throw e
+                }
+
+                val trailer = readJsonFrame(input)
+                val expectedSha = trailer.optString("sha256", "")
+                val actualSha = digest.digest().toHexString()
+                val verified = expectedSha.isNotEmpty() && expectedSha.equals(actualSha, ignoreCase = true)
+                if (!verified) allVerified = false
+
+                writeJsonFrame(out, JSONObject().apply {
+                    put("id", item.id)
+                    put("verified", verified)
+                    put("sha256", actualSha)
+                })
+
+                addHistory(
+                    TransferRecord(
+                        id = UUID.randomUUID().toString(),
+                        batchId = batchId,
+                        direction = "received",
+                        peerName = senderName,
+                        peerIp = senderIp,
+                        itemName = item.name,
+                        kind = item.kind,
+                        size = receivedBytes,
+                        mimeType = item.mimeType,
+                        savedPath = target.referencePath,
+                        status = "completed",
+                        sha256 = actualSha,
+                        verified = verified,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                )
+            }
+
+            val elapsedSec = maxOf(0.05, (SystemClock.elapsedRealtime() - startTimeMs) / 1000.0)
+            emitProgress(
+                batchId = batchId,
+                direction = "receive",
+                peerName = senderName,
+                peerIp = senderIp,
+                status = "completed",
+                itemName = itemList.lastOrNull()?.name ?: "Items",
+                itemIndex = itemList.size,
+                itemCount = itemList.size,
+                bytesTransferred = globalBytes,
+                totalBytes = maxOf(totalBytes, globalBytes),
+                speedBps = (globalBytes / elapsedSec).toLong(),
+                verified = allVerified
+            )
+        } catch (e: Exception) {
+            val cancelled = cancelFlag.get() || e is CancelledException
+            emitProgress(
+                batchId = batchId,
+                direction = "receive",
+                peerName = senderName,
+                peerIp = senderIp,
+                status = if (cancelled) "cancelled" else "failed",
+                itemName = "Incoming transfer",
+                itemIndex = 0,
+                itemCount = 1,
+                bytesTransferred = 0L,
+                totalBytes = 0L,
+                speedBps = 0L,
+                error = if (cancelled) null else (e.message ?: "Receive failed")
+            )
+        } finally {
+            cancelFlags.remove(batchId)
+            activeSockets.remove(batchId)
+            pendingApprovals.remove(batchId)
+            try {
+                client.close()
+            } catch (_: Exception) {
+                // Ignored
+            }
+            if (activeSockets.isEmpty()) {
+                onTransferStateActive(false)
+            }
+        }
+    }
+
+    private fun createReceiveOutputTarget(rawName: String, mimeType: String): ReceiveOutputTarget {
+        val safeName = BeamProtocol.sanitizeFileName(rawName)
+        val resolvedMime = BeamProtocol.guessMimeType(safeName, mimeType)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/${BeamProtocol.DOWNLOAD_SUBDIR}"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                val os = resolver.openOutputStream(uri)
+                if (os != null) {
+                    return ReceiveOutputTarget(
+                        outputStream = os,
+                        referencePath = uri.toString(),
+                        commit = {
+                            val done = ContentValues().apply {
+                                put(MediaStore.Downloads.IS_PENDING, 0)
+                            }
+                            resolver.update(uri, done, null, null)
+                        },
+                        abort = {
+                            try {
+                                resolver.delete(uri, null, null)
+                            } catch (_: Exception) {
+                                // Ignored
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // Fallback for Android 9 and below (or if MediaStore insert fails)
+        @Suppress("DEPRECATION")
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            BeamProtocol.DOWNLOAD_SUBDIR
+        ).apply { mkdirs() }
+        val targetFile = uniqueFile(dir, safeName)
+        return ReceiveOutputTarget(
+            outputStream = FileOutputStream(targetFile),
+            referencePath = targetFile.absolutePath,
+            commit = { /* already written */ },
+            abort = { targetFile.delete() }
+        )
+    }
+
+    private fun uniqueFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var index = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "${stem}_($index)$ext")
+            index++
+        }
+        return candidate
+    }
+
+    fun openFileOrInstall(pathOrUri: String, mimeType: String): Pair<Boolean, String?> {
+        return try {
+            val resolvedMime = BeamProtocol.guessMimeType(pathOrUri, mimeType)
+            val uri: Uri = if (pathOrUri.startsWith("content://")) {
+                Uri.parse(pathOrUri)
+            } else {
+                val file = File(pathOrUri)
+                if (!file.exists()) return false to "File not found on device."
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+            }
+
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, resolvedMime)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+            true to null
+        } catch (e: Exception) {
+            false to (e.message ?: "No compatible app found to open this file.")
+        }
+    }
+
+    fun getHistoryList(): List<Map<String, Any?>> = synchronized(historyLock) {
+        history.map { it.toMap() }
+    }
+
+    fun clearHistory() = synchronized(historyLock) {
+        history.clear()
+        prefs.edit().remove(BeamProtocol.KEY_HISTORY).apply()
+        emitEvent("historyUpdated", mapOf("history" to emptyList<Map<String, Any?>>()))
+    }
+
+    private fun addHistory(record: TransferRecord) {
+        val snapshot = synchronized(historyLock) {
+            history.add(0, record)
+            while (history.size > BeamProtocol.MAX_HISTORY_ITEMS) {
+                history.removeAt(history.lastIndex)
+            }
+            prefs.edit()
+                .putString(BeamProtocol.KEY_HISTORY, TransferRecord.listToJsonString(history))
+                .apply()
+            history.map { it.toMap() }
+        }
+        emitEvent("historyUpdated", mapOf("history" to snapshot))
+    }
+
+    private fun cleanupSend(batchId: String, socket: Socket?, tempFiles: List<File>) {
+        cancelFlags.remove(batchId)
+        activeSockets.remove(batchId)
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+            // Ignored
+        }
+        tempFiles.forEach { file ->
+            try {
+                file.delete()
+            } catch (_: Exception) {
+                // Ignored
+            }
+        }
+        if (activeSockets.isEmpty()) {
+            onTransferStateActive(false)
+        }
+    }
+
+    private fun writeJsonFrame(out: DataOutputStream, json: JSONObject) {
+        val bytes = json.toString().toByteArray(StandardCharsets.UTF_8)
+        out.writeInt(bytes.size)
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun readJsonFrame(input: DataInputStream): JSONObject {
+        val length = input.readInt()
+        if (length <= 0 || length > BeamProtocol.MAX_HEADER_BYTES) {
+            throw IllegalStateException("Invalid frame header length: $length")
+        }
+        val bytes = ByteArray(length)
+        input.readFully(bytes)
+        return JSONObject(String(bytes, StandardCharsets.UTF_8))
+    }
+
+    private fun emitProgress(
+        batchId: String,
+        direction: String,
+        peerName: String,
+        peerIp: String,
+        status: String,
+        itemName: String,
+        itemIndex: Int,
+        itemCount: Int,
+        bytesTransferred: Long,
+        totalBytes: Long,
+        speedBps: Long,
+        verified: Boolean = false,
+        error: String? = null
+    ) {
+        val progress = if (totalBytes > 0) {
+            (bytesTransferred.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0)
+        } else if (status == "completed") 1.0 else 0.0
+
+        val etaSeconds = if (speedBps > 0 && totalBytes > bytesTransferred) {
+            ((totalBytes - bytesTransferred) / speedBps).toInt()
+        } else 0
+
+        emitEvent(
+            "transferProgress",
+            mapOf(
+                "batchId" to batchId,
+                "direction" to direction,
+                "peerName" to peerName,
+                "peerIp" to peerIp,
+                "status" to status,
+                "itemName" to itemName,
+                "itemIndex" to itemIndex,
+                "itemCount" to itemCount,
+                "bytesTransferred" to bytesTransferred,
+                "totalBytes" to totalBytes,
+                "progress" to progress,
+                "speedBps" to speedBps,
+                "etaSeconds" to etaSeconds,
+                "verified" to verified,
+                "error" to error
+            )
+        )
+    }
+
+    private fun emitEvent(type: String, payload: Map<String, Any?>) {
+        onEvent(type, payload)
+    }
+
+    fun destroy() {
+        stopServer()
+        executor.shutdownNow()
+    }
+
+    private class CancelledException : Exception("Cancelled")
+
+    private data class PreparedSendEntry(
+        val spec: ShareItemSpec,
+        val file: File?,
+        val contentUri: Uri?
+    )
+
+    private data class IncomingItem(
+        val id: String,
+        val name: String,
+        val kind: String,
+        val size: Long,
+        val mimeType: String,
+        val packageName: String?,
+        val versionName: String?,
+        val isSplitApk: Boolean
+    ) {
+        fun toMap(): Map<String, Any?> = mapOf(
+            "id" to id,
+            "name" to name,
+            "kind" to kind,
+            "size" to size,
+            "mimeType" to mimeType,
+            "packageName" to packageName,
+            "versionName" to versionName,
+            "isSplitApk" to isSplitApk
+        )
+    }
+
+    private class ReceiveOutputTarget(
+        val outputStream: OutputStream,
+        val referencePath: String,
+        val commit: () -> Unit,
+        val abort: () -> Unit
+    )
+}

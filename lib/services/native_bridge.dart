@@ -1,0 +1,237 @@
+import 'package:flutter/services.dart';
+
+import '../models/models.dart';
+
+class NativeEvent {
+  const NativeEvent({required this.type, required this.data});
+
+  final String type;
+  final Map<dynamic, dynamic> data;
+}
+
+class NativeBridge {
+  NativeBridge._();
+
+  static final NativeBridge instance = NativeBridge._();
+
+  static const MethodChannel _method = MethodChannel('com.beamdrop.share/native');
+  static const EventChannel _events = EventChannel('com.beamdrop.share/events');
+
+  Stream<NativeEvent>? _eventStream;
+
+  Stream<NativeEvent> get events {
+    _eventStream ??= _events.receiveBroadcastStream().map((raw) {
+      if (raw is Map) {
+        final type = (raw['type'] as String?) ?? 'unknown';
+        final data = (raw['data'] as Map<dynamic, dynamic>?) ?? const {};
+        return NativeEvent(type: type, data: data);
+      }
+      return const NativeEvent(type: 'unknown', data: {});
+    });
+    return _eventStream!;
+  }
+
+  Future<DeviceInfo> getDeviceInfo() async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>('getDeviceInfo');
+    return DeviceInfo.fromMap(map ?? const {});
+  }
+
+  Future<DeviceInfo> setDeviceName(String name) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'setDeviceName',
+      {'name': name},
+    );
+    return DeviceInfo.fromMap(map ?? const {});
+  }
+
+  Future<PermissionState> getPermissions() async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>('getPermissions');
+    return PermissionState.fromMap(map ?? const {});
+  }
+
+  Future<PermissionState> requestPermissions() async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>('requestPermissions');
+    return PermissionState.fromMap(map ?? const {});
+  }
+
+  Future<void> openInstallPermissionSettings() async {
+    await _method.invokeMethod('openInstallPermissionSettings');
+  }
+
+  Future<void> openAppSettings() async {
+    await _method.invokeMethod('openAppSettings');
+  }
+
+  Future<void> startDiscovery({String mode = 'all'}) async {
+    await _method.invokeMethod('startDiscovery', {'mode': mode});
+  }
+
+  Future<void> stopDiscovery() async {
+    await _method.invokeMethod('stopDiscovery');
+  }
+
+  Future<List<PeerDevice>> getPeers() async {
+    final raw = await _method.invokeListMethod<dynamic>('getPeers') ?? const [];
+    return raw
+        .whereType<Map<dynamic, dynamic>>()
+        .map(PeerDevice.fromMap)
+        .toList();
+  }
+
+  Future<WifiDirectState> getWifiDirectState() async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>('getWifiDirectState');
+    return WifiDirectState.fromMap(map ?? const {});
+  }
+
+  Future<({bool ok, String? error})> connectWifiDirect(String deviceAddress) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'connectWifiDirect',
+      {'deviceAddress': deviceAddress},
+    );
+    return (
+      ok: (map?['ok'] as bool?) ?? false,
+      error: map?['error'] as String?,
+    );
+  }
+
+  Future<({bool ok, String? error})> createWifiDirectGroup() async {
+    final map = await _method
+        .invokeMapMethod<dynamic, dynamic>('createWifiDirectGroup');
+    return (
+      ok: (map?['ok'] as bool?) ?? false,
+      error: map?['error'] as String?,
+    );
+  }
+
+  Future<bool> disconnectWifiDirect() async {
+    return (await _method.invokeMethod<bool>('disconnectWifiDirect')) ?? false;
+  }
+
+  Future<PeerDevice> addManualPeer({
+    required String name,
+    required String ip,
+    required int port,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'addManualPeer',
+      {'name': name, 'ip': ip, 'port': port},
+    );
+    return PeerDevice.fromMap(map ?? const {});
+  }
+
+  Future<void> removeManualPeer(String id) async {
+    await _method.invokeMethod('removeManualPeer', {'id': id});
+  }
+
+  Future<List<InstalledApp>> getInstalledApps({
+    bool includeSystem = false,
+    bool forceRefresh = false,
+  }) async {
+    final raw = await _method.invokeListMethod<dynamic>(
+          'getInstalledApps',
+          {
+            'includeSystem': includeSystem,
+            'forceRefresh': forceRefresh,
+          },
+        ) ??
+        const [];
+    return raw
+        .whereType<Map<dynamic, dynamic>>()
+        .map(InstalledApp.fromMap)
+        .toList();
+  }
+
+  Future<Uint8List?> getAppIconBytes(String packageName) async {
+    return _method.invokeMethod<Uint8List>(
+      'getAppIcon',
+      {'packageName': packageName},
+    );
+  }
+
+  Future<List<ShareItem>> pickFiles({
+    String mimeType = '*/*',
+    bool multiple = true,
+    List<String>? extraMimeTypes,
+  }) async {
+    final raw = await _method.invokeListMethod<dynamic>(
+          'pickFiles',
+          {
+            'mimeType': mimeType,
+            'multiple': multiple,
+            'extraMimeTypes': ?extraMimeTypes,
+          },
+        ) ??
+        const [];
+    return raw
+        .whereType<Map<dynamic, dynamic>>()
+        .map(ShareItem.fromMap)
+        .toList();
+  }
+
+  Future<String> sendItems({
+    required String targetIp,
+    required int targetPort,
+    required String targetName,
+    required List<ShareItem> items,
+  }) async {
+    final batchId = await _method.invokeMethod<String>('sendItems', {
+      'targetIp': targetIp,
+      'targetPort': targetPort,
+      'targetName': targetName,
+      'items': items.map((e) => e.toMap()).toList(),
+    });
+    return batchId ?? '';
+  }
+
+  Future<void> respondToIncoming(String batchId, bool accepted) async {
+    await _method.invokeMethod('respondToIncoming', {
+      'batchId': batchId,
+      'accepted': accepted,
+    });
+  }
+
+  Future<void> cancelTransfer(String batchId) async {
+    await _method.invokeMethod('cancelTransfer', {'batchId': batchId});
+  }
+
+  Future<bool> setAutoAccept(bool enabled) async {
+    return (await _method.invokeMethod<bool>('setAutoAccept', {'enabled': enabled})) ??
+        enabled;
+  }
+
+  Future<List<TransferRecord>> getHistory() async {
+    final raw = await _method.invokeListMethod<dynamic>('getHistory') ?? const [];
+    return raw
+        .whereType<Map<dynamic, dynamic>>()
+        .map(TransferRecord.fromMap)
+        .toList();
+  }
+
+  Future<void> clearHistory() async {
+    await _method.invokeMethod('clearHistory');
+  }
+
+  Future<({bool ok, String? error})> openFile({
+    required String path,
+    required String mimeType,
+  }) async {
+    final map = await _method.invokeMapMethod<dynamic, dynamic>(
+      'openFile',
+      {'path': path, 'mimeType': mimeType},
+    );
+    return (
+      ok: (map?['ok'] as bool?) ?? false,
+      error: map?['error'] as String?,
+    );
+  }
+
+  Future<List<ShareItem>> consumePendingSharedItems() async {
+    final raw =
+        await _method.invokeListMethod<dynamic>('consumePendingSharedItems') ??
+            const [];
+    return raw
+        .whereType<Map<dynamic, dynamic>>()
+        .map(ShareItem.fromMap)
+        .toList();
+  }
+}
