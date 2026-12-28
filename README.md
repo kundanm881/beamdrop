@@ -22,15 +22,11 @@ Built with a **thin Flutter (Material 3 + GetX) UI** and a **native Kotlin engin
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/01_chats.png" width="210" alt="Chats list with Local and Internet badges" />
-  <img src="docs/screenshots/02_chat.png" width="210" alt="1:1 chat with read receipts" />
-  <img src="docs/screenshots/03_qr_connect.png" width="210" alt="Connect by permanent Device ID or QR" />
-  <img src="docs/screenshots/05_nearby.png" width="210" alt="Nearby radar discovery" />
-</p>
-<p align="center">
-  <img src="docs/screenshots/04_voice_call.png" width="210" alt="Local voice call screen" />
-  <img src="docs/screenshots/07_video_call.png" width="210" alt="Live two-way video call with PiP" />
-  <img src="docs/screenshots/06_settings.png" width="210" alt="Settings with permanent Device ID" />
+  <img src="docs/screenshots/01_chats.png" width="180" alt="Chats list with Local and Internet badges" />
+  <img src="docs/screenshots/02_chat.png" width="180" alt="1:1 chat with read receipts" />
+  <img src="docs/screenshots/03_qr_connect.png" width="180" alt="Connect by permanent Device ID or QR" />
+  <img src="docs/screenshots/05_nearby.png" width="180" alt="Nearby radar discovery" />
+  <img src="docs/screenshots/06_settings.png" width="180" alt="Settings with permanent Device ID" />
 </p>
 
 ---
