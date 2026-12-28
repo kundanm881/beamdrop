@@ -170,14 +170,20 @@ class BeamDropEngineHost(
         val ip = BeamProtocol.normalizeIp(
             intent.getStringExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_IP)
         )
-        if (ip.isEmpty()) return
+        val peerId = intent.getStringExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_ID)
+            ?.trim()
+            ?.ifEmpty { null }
+            ?: ip
+        if (peerId.isEmpty() && ip.isEmpty()) return
         val name = intent.getStringExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_NAME) ?: ip
         val port = intent.getIntExtra(
             ChatNotificationHelper.EXTRA_OPEN_CHAT_PORT,
             BeamProtocol.DEFAULT_PORT
         )
+        intent.removeExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_ID)
         intent.removeExtra(ChatNotificationHelper.EXTRA_OPEN_CHAT_IP)
         val payload = mapOf(
+            "peerId" to peerId,
             "peerIp" to ip,
             "peerName" to name,
             "peerPort" to port
@@ -325,7 +331,7 @@ class BeamDropEngineHost(
             "updateBackgroundStatus" -> {
                 val text = call.argument<String>("text") ?: ""
                 val keepAlive = call.argument<Boolean>("keepAlive") ?: false
-                runtime.updateServiceStatus(text, keepAlive)
+                runtime.updateServiceStatus(text)
                 result.success(true)
             }
 
@@ -435,26 +441,24 @@ class BeamDropEngineHost(
             }
 
             "sendChatMessage" -> {
+                val peerId = call.argument<String>("peerId") ?: ""
                 val ip = call.argument<String>("targetIp") ?: ""
                 val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                val peerName = call.argument<String>("peerName") ?: ip
                 val messageId = call.argument<String>("messageId") ?: UUID.randomUUID().toString()
                 val text = call.argument<String>("text") ?: ""
-                val groupId = call.argument<String>("groupId")
-                val groupName = call.argument<String>("groupName")
-                @Suppress("UNCHECKED_CAST")
-                val groupMembers = call.argument<List<Map<String, Any?>>>("groupMembers")
-                runtime.markChatPeerConnected(ip)
-                transferEngine.sendChatMessage(
-                    ip,
-                    port,
-                    messageId,
-                    text,
-                    groupId,
-                    groupName,
-                    groupMembers
-                ) { ok, status, err ->
+                val canonicalId = runtime.resolveCanonicalPeerId(peerId, ip, peerName, port)
+                runtime.markPeerConnected(canonicalId, ip)
+                transferEngine.sendChatMessage(ip, port, messageId, text) { ok, status, err ->
                     runOnMain {
-                        result.success(mapOf("ok" to ok, "status" to status, "error" to err))
+                        result.success(
+                            mapOf(
+                                "ok" to ok,
+                                "peerId" to canonicalId,
+                                "status" to status,
+                                "error" to err
+                            )
+                        )
                     }
                 }
             }
@@ -478,39 +482,12 @@ class BeamDropEngineHost(
             }
 
             "setActiveChatPeer" -> {
-                val rawIp = call.argument<String>("peerIp")
-                val normalized = BeamProtocol.normalizeIp(rawIp).ifEmpty { null }
-                runtime.activeChatPeerIp = normalized
-                if (normalized != null) {
-                    chatNotifications.cancelForPeer(normalized)
-                }
-                val altIp = BeamProtocol.normalizeIp(call.argument<String>("altPeerIp"))
-                    .ifEmpty { null }
-                if (altIp != null) {
-                    chatNotifications.cancelForPeer(altIp)
-                }
-                result.success(true)
-            }
-
-            "showChatNotification" -> {
-                val chatOpenInForeground =
-                    runtime.isUiResumed && !runtime.activeChatPeerIp.isNullOrBlank()
-                if (!chatOpenInForeground) {
-                    val peerIp = BeamProtocol.normalizeIp(call.argument<String>("peerIp"))
-                    val peerName = call.argument<String>("peerName") ?: peerIp
-                    val peerPort = call.argument<Int>("peerPort") ?: BeamProtocol.DEFAULT_PORT
-                    val text = call.argument<String>("text") ?: ""
-                    val timestampMs =
-                        call.argument<Long>("timestampMs") ?: System.currentTimeMillis()
-                    if (peerIp.isNotEmpty() && text.isNotEmpty()) {
-                        chatNotifications.showChatNotification(
-                            peerIp,
-                            peerName,
-                            peerPort,
-                            text,
-                            timestampMs
-                        )
-                    }
+                val peerId = call.argument<String>("peerId")?.trim()?.ifEmpty { null }
+                    ?: BeamProtocol.normalizeIp(call.argument<String>("peerIp")).ifEmpty { null }
+                runtime.activeChatPeerId = peerId
+                if (peerId != null) {
+                    chatNotifications.cancelForPeer(peerId)
+                    backgroundExecutor.execute { runtime.chatDb.setUnreadCount(peerId, 0) }
                 }
                 result.success(true)
             }
@@ -564,98 +541,6 @@ class BeamDropEngineHost(
 
             "getHistory" -> result.success(transferEngine.getHistoryList())
 
-            "regenerateInternetCode" -> {
-                val updated = runtime.regenerateInternetCode()
-                result.success(updated)
-            }
-
-            "readShareItemChunk" -> {
-                val uriOrPath = call.argument<String>("uriOrPath") ?: ""
-                val pkg = call.argument<String>("packageName")
-                val offset = (call.argument<Number>("offset"))?.toLong() ?: 0L
-                val length = (call.argument<Number>("length"))?.toInt() ?: 16384
-                backgroundExecutor.execute {
-                    val res = transferEngine.readShareItemChunk(uriOrPath, pkg, offset, length)
-                    runOnMain { result.success(res) }
-                }
-            }
-
-            "createWebRtcIncomingFile" -> {
-                val name = call.argument<String>("name") ?: "file"
-                val mime = call.argument<String>("mimeType") ?: "application/octet-stream"
-                val res = transferEngine.createWebRtcIncomingFile(name, mime)
-                if (res != null) {
-                    result.success(mapOf("ok" to true, "tempPath" to res.first, "mimeType" to res.second))
-                } else {
-                    result.success(mapOf("ok" to false))
-                }
-            }
-
-            "appendTempFileBytes" -> {
-                val tempPath = call.argument<String>("tempPath") ?: ""
-                val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)
-                backgroundExecutor.execute {
-                    val ok = transferEngine.appendTempFileBytes(tempPath, bytes)
-                    runOnMain { result.success(ok) }
-                }
-            }
-
-            "commitWebRtcIncomingFile" -> {
-                val tempPath = call.argument<String>("tempPath") ?: ""
-                val name = call.argument<String>("name") ?: "file"
-                val mime = call.argument<String>("mimeType") ?: "application/octet-stream"
-                val peerName = call.argument<String>("peerName") ?: "Internet Peer"
-                val peerIp = call.argument<String>("peerIp") ?: ""
-                val kind = call.argument<String>("kind") ?: "file"
-                val size = (call.argument<Number>("size"))?.toLong() ?: 0L
-                val batchId = call.argument<String>("batchId") ?: UUID.randomUUID().toString()
-                backgroundExecutor.execute {
-                    val savedPath = transferEngine.commitWebRtcIncomingFile(tempPath, name, mime)
-                    if (savedPath != null) {
-                        transferEngine.addExternalHistoryRecord(
-                            batchId = batchId,
-                            direction = "received",
-                            peerName = peerName,
-                            peerIp = peerIp,
-                            itemName = name,
-                            kind = kind,
-                            size = size,
-                            mimeType = mime,
-                            savedPath = savedPath
-                        )
-                    }
-                    runOnMain {
-                        result.success(mapOf("ok" to (savedPath != null), "savedPath" to savedPath))
-                    }
-                }
-            }
-
-            "recordExternalTransfer" -> {
-                val batchId = call.argument<String>("batchId") ?: UUID.randomUUID().toString()
-                val direction = call.argument<String>("direction") ?: "sent"
-                val peerName = call.argument<String>("peerName") ?: "Internet Peer"
-                val peerIp = call.argument<String>("peerIp") ?: ""
-                val name = call.argument<String>("name") ?: "file"
-                val kind = call.argument<String>("kind") ?: "file"
-                val size = (call.argument<Number>("size"))?.toLong() ?: 0L
-                val mime = call.argument<String>("mimeType") ?: "application/octet-stream"
-                val savedPath = call.argument<String>("savedPath")
-                val status = call.argument<String>("status") ?: "completed"
-                transferEngine.addExternalHistoryRecord(
-                    batchId = batchId,
-                    direction = direction,
-                    peerName = peerName,
-                    peerIp = peerIp,
-                    itemName = name,
-                    kind = kind,
-                    size = size,
-                    mimeType = mime,
-                    savedPath = savedPath,
-                    status = status
-                )
-                result.success(true)
-            }
-
             "deleteHistoryRecord" -> {
                 val id = call.argument<String>("id") ?: ""
                 transferEngine.deleteHistoryRecord(id)
@@ -681,28 +566,24 @@ class BeamDropEngineHost(
                 result.success(items)
             }
 
-            "getNetworkState" -> {
-                backgroundExecutor.execute {
-                    val state = runtime.networkMonitor.currentState()
-                    runOnMain { result.success(state) }
-                }
-            }
-
-            "probeTcpPeer" -> {
-                val ip = call.argument<String>("ip") ?: ""
-                val port = call.argument<Int>("port") ?: BeamProtocol.DEFAULT_PORT
-                val timeoutMs = call.argument<Int>("timeoutMs") ?: 1000
-                runtime.networkMonitor.probeTcpPeer(ip, port, timeoutMs) { reachable ->
-                    runOnMain { result.success(reachable) }
-                }
-            }
-
             "sendPeerInfo" -> {
                 val targetIp = call.argument<String>("targetIp") ?: ""
                 val targetPort = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
                 transferEngine.sendPeerInfo(targetIp, targetPort) { ok, info ->
+                    val peerId = info?.get("deviceId") as? String
+                    val name = info?.get("name") as? String
+                    val localIp = (info?.get("localIp") as? String) ?: targetIp
+                    val localPort = (info?.get("localPort") as? Int) ?: targetPort
+                    val canonicalId = if (ok) {
+                        runtime.resolveCanonicalPeerId(peerId, localIp, name, localPort)
+                    } else ""
                     runOnMain {
-                        result.success(mapOf("ok" to ok, "peer" to info))
+                        result.success(
+                            mapOf(
+                                "ok" to ok,
+                                "peer" to if (ok && info != null) info.toMutableMap().apply { put("deviceId", canonicalId) } else null
+                            )
+                        )
                     }
                 }
             }
@@ -729,11 +610,12 @@ class BeamDropEngineHost(
             }
 
             "showCallNotification" -> {
+                val peerId = call.argument<String>("peerId") ?: ""
                 val peerIp = BeamProtocol.normalizeIp(call.argument<String>("peerIp"))
                 val peerName = call.argument<String>("peerName") ?: peerIp
                 val peerPort = call.argument<Int>("peerPort") ?: BeamProtocol.DEFAULT_PORT
                 val isVideo = call.argument<Boolean>("isVideo") ?: false
-                chatNotifications.showIncomingCallNotification(peerIp, peerName, peerPort, isVideo)
+                chatNotifications.showIncomingCallNotification(peerId, peerIp, peerName, peerPort, isVideo)
                 result.success(true)
             }
 
@@ -747,26 +629,6 @@ class BeamDropEngineHost(
                 result.success(applied)
             }
 
-            "getPairedPeers" -> {
-                result.success(runtime.getPairedPeersJson())
-            }
-
-            "savePairedPeers" -> {
-                val json = call.argument<String>("json") ?: "[]"
-                runtime.savePairedPeersJson(json)
-                result.success(true)
-            }
-
-            "getCustomChatLists" -> {
-                result.success(runtime.getCustomChatListsJson())
-            }
-
-            "saveCustomChatLists" -> {
-                val json = call.argument<String>("json") ?: "[]"
-                runtime.saveCustomChatListsJson(json)
-                result.success(true)
-            }
-
             "getStoredChats" -> {
                 backgroundExecutor.execute {
                     val snapshot = runtime.chatDb.loadSnapshot()
@@ -775,11 +637,19 @@ class BeamDropEngineHost(
             }
 
             "saveChatMessage" -> {
-                val threadKey = call.argument<String>("threadKey") ?: ""
                 @Suppress("UNCHECKED_CAST")
                 val message = call.argument<Map<String, Any?>>("message") ?: emptyMap()
                 backgroundExecutor.execute {
-                    runtime.chatDb.upsertMessage(threadKey, message)
+                    runtime.chatDb.upsertMessage(message)
+                    runOnMain { result.success(true) }
+                }
+            }
+
+            "deleteKnownPeer" -> {
+                val peerId = call.argument<String>("peerId") ?: ""
+                backgroundExecutor.execute {
+                    runtime.chatDb.deletePeer(peerId)
+                    runtime.chatDb.deleteThread(peerId)
                     runOnMain { result.success(true) }
                 }
             }
@@ -811,35 +681,18 @@ class BeamDropEngineHost(
             }
 
             "clearChatThread" -> {
-                val threadKey = call.argument<String>("threadKey") ?: ""
+                val peerId = call.argument<String>("peerId") ?: ""
                 backgroundExecutor.execute {
-                    runtime.chatDb.deleteThread(threadKey)
-                    runOnMain { result.success(true) }
-                }
-            }
-
-            "saveChatGroup" -> {
-                @Suppress("UNCHECKED_CAST")
-                val group = call.argument<Map<String, Any?>>("group") ?: emptyMap()
-                backgroundExecutor.execute {
-                    runtime.chatDb.upsertGroup(group)
-                    runOnMain { result.success(true) }
-                }
-            }
-
-            "deleteChatGroup" -> {
-                val id = call.argument<String>("id") ?: ""
-                backgroundExecutor.execute {
-                    runtime.chatDb.deleteGroup(id)
+                    runtime.chatDb.deleteThread(peerId)
                     runOnMain { result.success(true) }
                 }
             }
 
             "setChatUnread" -> {
-                val threadKey = call.argument<String>("threadKey") ?: ""
+                val peerId = call.argument<String>("peerId") ?: ""
                 val count = call.argument<Int>("count") ?: 0
                 backgroundExecutor.execute {
-                    runtime.chatDb.setUnreadCount(threadKey, count)
+                    runtime.chatDb.setUnreadCount(peerId, count)
                     runOnMain { result.success(true) }
                 }
             }
@@ -855,7 +708,6 @@ class BeamDropEngineHost(
             "profileBio" to runtime.profileBio,
             "profileAvatar" to runtime.profileAvatar,
             "profileColor" to runtime.profileColor,
-            "internetCode" to runtime.internetCode,
             "port" to transferEngine.listeningPort,
             "primaryIp" to BeamProtocol.primaryIp(),
             "addresses" to BeamProtocol.getLocalIpv4Addresses(),

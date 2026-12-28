@@ -65,187 +65,176 @@ class _CallScreenState extends State<CallScreen>
           body: call == null
               ? const SizedBox.shrink()
               : Stack(
-            fit: StackFit.expand,
-            children: [
-              // Background gradient or full-screen remote video
-              if (isVideoActive &&
-                  _controller.hasRemoteVideoStream.value &&
-                  call.remoteVideoEnabled)
-                RTCVideoView(
-                  _controller.callRemoteRenderer,
-                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                )
-              else
-                _buildGradientBackdrop(call),
-
-              // Top overlay: Peer name, route badge, call phase/timer
-              SafeArea(
-                child: Column(
+                  fit: StackFit.expand,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
-                      child: Row(
+                    if (isVideoActive &&
+                        _controller.hasRemoteVideoStream.value &&
+                        call.remoteVideoEnabled)
+                      RTCVideoView(
+                        _controller.callRemoteRenderer,
+                        objectFit:
+                            RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                      )
+                    else
+                      _buildGradientBackdrop(call),
+                    SafeArea(
+                      child: Column(
                         children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
                             child: Row(
-                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  call.transport == 'internet'
-                                      ? Icons.public_rounded
-                                      : Icons.wifi_rounded,
-                                  size: 14,
-                                  color: Colors.white70,
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  call.transport == 'internet'
-                                      ? 'Internet'
-                                      : 'Local',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.wifi_rounded,
+                                        size: 14,
+                                        color: Colors.white70,
+                                      ),
+                                      SizedBox(width: 5),
+                                      Text(
+                                        'Local',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
+                                const Spacer(),
+                                if (call.isVideo && isVideoActive)
+                                  IconButton(
+                                    tooltip: 'Switch camera',
+                                    style: IconButton.styleFrom(
+                                      backgroundColor:
+                                          Colors.white.withValues(alpha: 0.14),
+                                    ),
+                                    onPressed: _controller.switchCallCamera,
+                                    icon: const Icon(
+                                      Icons.cameraswitch_rounded,
+                                      color: Colors.white,
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
-                          const Spacer(),
-                          if (call.isVideo && isVideoActive)
-                            IconButton(
-                              tooltip: 'Switch camera',
-                              style: IconButton.styleFrom(
-                                backgroundColor:
-                                    Colors.white.withValues(alpha: 0.14),
-                              ),
-                              onPressed: _controller.switchCallCamera,
-                              icon: const Icon(
-                                Icons.cameraswitch_rounded,
+                          if (!isVideoActive ||
+                              !_controller.hasRemoteVideoStream.value ||
+                              !call.remoteVideoEnabled) ...[
+                            const Spacer(),
+                            _buildAvatarHero(call),
+                            const SizedBox(height: 22),
+                            Text(
+                              call.peerName,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
                                 color: Colors.white,
+                                fontSize: 28,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
+                            const SizedBox(height: 8),
+                            Text(
+                              call.phaseLabel,
+                              style: TextStyle(
+                                color: call.phase == CallPhase.reconnecting
+                                    ? const Color(0xFFFBBF24)
+                                    : Colors.white70,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            const Spacer(flex: 2),
+                          ] else ...[
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Column(
+                                children: [
+                                  Text(
+                                    call.peerName,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 22,
+                                      fontWeight: FontWeight.w700,
+                                      shadows: [
+                                        Shadow(
+                                          blurRadius: 10,
+                                          color: Colors.black54,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    call.phaseLabel,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w500,
+                                      shadows: [
+                                        Shadow(
+                                          blurRadius: 8,
+                                          color: Colors.black54,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const Spacer(),
+                          ],
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+                            child: call.phase == CallPhase.incomingRinging
+                                ? _buildIncomingControls(call)
+                                : _buildActiveControls(call),
+                          ),
                         ],
                       ),
                     ),
-
-                    if (!isVideoActive ||
-                        !_controller.hasRemoteVideoStream.value ||
-                        !call.remoteVideoEnabled) ...[
-                      const Spacer(),
-                      _buildAvatarHero(call),
-                      const SizedBox(height: 22),
-                      Text(
-                        call.peerName,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 28,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        call.phaseLabel,
-                        style: TextStyle(
-                          color: call.phase == CallPhase.reconnecting
-                              ? const Color(0xFFFBBF24)
-                              : Colors.white70,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      const Spacer(flex: 2),
-                    ] else ...[
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Column(
-                          children: [
-                            Text(
-                              call.peerName,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 22,
-                                fontWeight: FontWeight.w700,
-                                shadows: [
-                                  Shadow(
-                                    blurRadius: 10,
-                                    color: Colors.black54,
-                                  ),
-                                ],
+                    if (call.isVideo &&
+                        _controller.hasLocalVideoStream.value &&
+                        !call.isCameraOff)
+                      Positioned(
+                        right: 16,
+                        bottom: 128,
+                        width: 112,
+                        height: 156,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(18),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: Colors.black87,
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.35),
+                                width: 1.5,
                               ),
+                              borderRadius: BorderRadius.circular(18),
                             ),
-                            const SizedBox(height: 4),
-                            Text(
-                              call.phaseLabel,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w500,
-                                shadows: [
-                                  Shadow(
-                                    blurRadius: 8,
-                                    color: Colors.black54,
-                                  ),
-                                ],
-                              ),
+                            child: RTCVideoView(
+                              _controller.callLocalRenderer,
+                              mirror: true,
+                              objectFit: RTCVideoViewObjectFit
+                                  .RTCVideoViewObjectFitCover,
                             ),
-                          ],
+                          ),
                         ),
                       ),
-                      const Spacer(),
-                    ],
-
-                    // Bottom controls
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-                      child: call.phase == CallPhase.incomingRinging
-                          ? _buildIncomingControls(call)
-                          : _buildActiveControls(call),
-                    ),
                   ],
                 ),
-              ),
-
-              // Local camera PiP preview on video calls
-              if (call.isVideo &&
-                  _controller.hasLocalVideoStream.value &&
-                  !call.isCameraOff)
-                Positioned(
-                  right: 16,
-                  bottom: 128,
-                  width: 112,
-                  height: 156,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(18),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: Colors.black87,
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.35),
-                          width: 1.5,
-                        ),
-                        borderRadius: BorderRadius.circular(18),
-                      ),
-                      child: RTCVideoView(
-                        _controller.callLocalRenderer,
-                        mirror: true,
-                        objectFit:
-                            RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
         ),
       );
     });

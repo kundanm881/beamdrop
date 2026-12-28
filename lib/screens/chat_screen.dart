@@ -7,7 +7,6 @@ import 'package:material_ui/material_ui.dart';
 import '../models/models.dart';
 import '../state/app_controller.dart';
 import '../utils/formatters.dart';
-import '../widgets/custom_list_sheets.dart';
 import '../widgets/image_preview_screen.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -54,7 +53,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_isLocalTyping) {
       unawaited(_controller.setChatTyping(widget.peer, false));
     }
-    _controller.closeChat(widget.peer.ip);
+    _controller.closeChat(widget.peer.id);
     _textController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -196,11 +195,9 @@ class _ChatScreenState extends State<ChatScreen> {
                   const Color(0xFFF59E0B),
                 _ => const Color(0xFF94A3B8),
               };
-              final avatarColor = live.transport == 'internet'
-                  ? const Color(0xFF4F46E5)
-                  : (live.transport == 'wifi_direct'
-                      ? const Color(0xFF8B5CF6)
-                      : const Color(0xFF0E7490));
+              final avatarColor = live.transport == 'wifi_direct'
+                  ? const Color(0xFF8B5CF6)
+                  : const Color(0xFF0E7490);
               return Stack(
                 clipBehavior: Clip.none,
                 children: [
@@ -262,7 +259,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
                   Obx(() {
-                    final typing = _controller.isPeerTyping(peer.ip);
+                    final typing = _controller.isPeerTyping(peer.id);
                     final live = _controller.livePeerFor(peer);
                     final statusText = _controller.peerDisplayStatus(live);
                     final isWaiting = live.status == 'waiting_network' ||
@@ -310,123 +307,10 @@ class _ChatScreenState extends State<ChatScreen> {
             onPressed: () => _showSharedFilesSheet(context),
             icon: const Icon(Icons.folder_outlined),
           ),
-          IconButton(
-            tooltip: 'Add to list',
-            onPressed: () => showManageChatListsSheet(
-              context,
-              _controller,
-              chatKey: peer.ip,
-              chatName: peer.name,
-            ),
-            icon: const Icon(Icons.playlist_add_rounded),
-          ),
         ],
       ),
       body: Column(
         children: [
-          Obx(() {
-            final assignedLists = _controller.listsForChat(peer.ip);
-            if (assignedLists.isEmpty) return const SizedBox.shrink();
-            return Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-              decoration: BoxDecoration(
-                color: scheme.surface,
-                border: Border(
-                  bottom: BorderSide(
-                    color: scheme.outlineVariant.withValues(alpha: 0.25),
-                  ),
-                ),
-              ),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final list in assignedLists) ...[
-                      InkWell(
-                        borderRadius: BorderRadius.circular(999),
-                        onTap: () => showManageChatListsSheet(
-                          context,
-                          _controller,
-                          chatKey: peer.ip,
-                          chatName: peer.name,
-                        ),
-                        child: Container(
-                          margin: const EdgeInsets.only(right: 6),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Color(list.colorValue).withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  color: Color(list.colorValue),
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              const SizedBox(width: 5),
-                              Text(
-                                list.name,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: Color(list.colorValue),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            );
-          }),
-          Obx(() {
-            final net = _controller.networkState.value;
-            final msg = net.bannerMessage;
-            if (msg.isEmpty) return const SizedBox.shrink();
-            final bg =
-                net.isOffline ? scheme.errorContainer : const Color(0xFFFEF3C7);
-            final fg = net.isOffline
-                ? scheme.onErrorContainer
-                : const Color(0xFF92400E);
-            return Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-              color: bg,
-              child: Row(
-                children: [
-                  Icon(
-                    net.isOffline
-                        ? Icons.wifi_off_rounded
-                        : Icons.cloud_off_rounded,
-                    size: 16,
-                    color: fg,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      msg,
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                            color: fg,
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }),
           Expanded(
             child: Stack(
               children: [
@@ -439,8 +323,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
                 Obx(() {
-              final timeline = _controller.timelineForPeer(peer.ip);
-              final typing = _controller.isPeerTyping(peer.ip);
+              final timeline = _controller.timelineForPeer(peer);
+              final typing = _controller.isPeerTyping(peer.id);
 
               if (timeline.length != _lastMessageCount ||
                   typing != _lastTypingVisible) {
@@ -1614,7 +1498,7 @@ class _ChatScreenState extends State<ChatScreen> {
             return SafeArea(
               top: false,
               child: Obx(() {
-                final allRecords = _controller.recordsForPeer(peer.ip);
+                final allRecords = _controller.recordsForPeer(peer);
                 final sentCount =
                     allRecords.where((r) => r.direction == 'sent').length;
                 final receivedCount = allRecords.length - sentCount;
@@ -1807,7 +1691,7 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               onTap: () {
                 Navigator.of(ctx).pop();
-                _controller.deleteMessage(widget.peer.ip, msg.id);
+                _controller.deleteMessage(widget.peer.id, msg.id);
               },
             ),
             const SizedBox(height: 8),

@@ -77,20 +77,6 @@ class PermissionManager(private val activity: Activity) {
         )
     }
 
-    fun requestAllPermissions(callback: (Map<String, Any>) -> Unit) {
-        val missing = requiredRuntimePermissions().filter { !isGranted(it) }
-        if (missing.isEmpty()) {
-            callback(getStatusMap())
-            return
-        }
-        pendingResultCallback = callback
-        ActivityCompat.requestPermissions(
-            activity,
-            missing.toTypedArray(),
-            REQUEST_CODE_PERMISSIONS
-        )
-    }
-
     fun hasCallPermissions(video: Boolean): Boolean {
         val audioOk = isGranted(Manifest.permission.RECORD_AUDIO)
         val cameraOk = !video || isGranted(Manifest.permission.CAMERA)
@@ -111,6 +97,20 @@ class PermissionManager(private val activity: Activity) {
             activity,
             missing.toTypedArray(),
             REQUEST_CODE_CALL_PERMISSIONS
+        )
+    }
+
+    fun requestAllPermissions(callback: (Map<String, Any>) -> Unit) {
+        val missing = requiredRuntimePermissions().filter { !isGranted(it) }
+        if (missing.isEmpty()) {
+            callback(getStatusMap())
+            return
+        }
+        pendingResultCallback = callback
+        ActivityCompat.requestPermissions(
+            activity,
+            missing.toTypedArray(),
+            REQUEST_CODE_PERMISSIONS
         )
     }
 

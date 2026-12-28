@@ -108,18 +108,11 @@ class HomeShell extends GetView<AppController> {
         actions: [
           Obx(() {
             final tab = controller.currentTabIndex.value;
-            if (tab == 0) {
+            if (tab == 0 || tab == 1) {
               return IconButton(
-                tooltip: 'Receive info',
+                tooltip: 'QR Connect',
                 onPressed: () => showDeviceReceiveSheet(context, controller),
-                icon: const Icon(Icons.info_outline_rounded),
-              );
-            }
-            if (tab == 1) {
-              return IconButton(
-                tooltip: 'New group chat',
-                onPressed: () => showCreateGroupSheet(context, controller),
-                icon: const Icon(Icons.group_add_rounded),
+                icon: const Icon(Icons.qr_code_2_rounded),
               );
             }
             return const SizedBox.shrink();

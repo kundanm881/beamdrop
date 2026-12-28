@@ -40,7 +40,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         runtime.isUiResumed = true
         runtime.engineHost.attachActivity(this, permissionManager)
-        runtime.activeChatPeerIp?.let { runtime.chatNotifications.cancelForPeer(it) }
+        runtime.activeChatPeerId?.let { runtime.chatNotifications.cancelForPeer(it) }
     }
 
     override fun onPause() {
@@ -73,7 +73,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         runtime.isUiResumed = false
-        runtime.activeChatPeerIp = null
+        runtime.activeChatPeerId = null
         runtime.engineHost.detachActivity(this)
         if (!runtime.isBackgroundEnabled()) {
             BeamDropService.stop(applicationContext)

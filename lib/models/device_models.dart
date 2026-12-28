@@ -1,5 +1,66 @@
-import 'network_models.dart';
 import 'transfer_models.dart';
+
+class NetworkAddressInfo {
+  const NetworkAddressInfo({
+    required this.ip,
+    required this.interfaceName,
+    required this.kind,
+  });
+
+  final String ip;
+  final String interfaceName;
+  final String kind;
+
+  factory NetworkAddressInfo.fromMap(Map<dynamic, dynamic> map) {
+    return NetworkAddressInfo(
+      ip: (map['ip'] as String?) ?? '0.0.0.0',
+      interfaceName: (map['interface'] as String?) ?? 'net',
+      kind: (map['kind'] as String?) ?? 'lan',
+    );
+  }
+}
+
+class WifiDirectState {
+  const WifiDirectState({
+    required this.supported,
+    required this.enabled,
+    required this.connected,
+    required this.isGroupOwner,
+    this.groupOwnerAddress,
+    this.networkName,
+    this.passphrase,
+    this.clientCount = 0,
+  });
+
+  final bool supported;
+  final bool enabled;
+  final bool connected;
+  final bool isGroupOwner;
+  final String? groupOwnerAddress;
+  final String? networkName;
+  final String? passphrase;
+  final int clientCount;
+
+  factory WifiDirectState.initial() => const WifiDirectState(
+        supported: false,
+        enabled: false,
+        connected: false,
+        isGroupOwner: false,
+      );
+
+  factory WifiDirectState.fromMap(Map<dynamic, dynamic> map) {
+    return WifiDirectState(
+      supported: (map['supported'] as bool?) ?? false,
+      enabled: (map['enabled'] as bool?) ?? false,
+      connected: (map['connected'] as bool?) ?? false,
+      isGroupOwner: (map['isGroupOwner'] as bool?) ?? false,
+      groupOwnerAddress: map['groupOwnerAddress'] as String?,
+      networkName: map['networkName'] as String?,
+      passphrase: map['passphrase'] as String?,
+      clientCount: ((map['clientCount'] as num?)?.toInt()) ?? 0,
+    );
+  }
+}
 
 class DeviceInfo {
   const DeviceInfo({
@@ -8,7 +69,6 @@ class DeviceInfo {
     this.profileBio = '',
     this.profileAvatar = 'person',
     this.profileColor = 0xFF0E7490,
-    this.internetCode = '',
     required this.port,
     required this.primaryIp,
     required this.addresses,
@@ -24,12 +84,12 @@ class DeviceInfo {
     required this.wifiDirect,
   });
 
+  /// Permanent, unique device identifier (`BD-XXXX-XXXX-XXXX`).
   final String id;
   final String name;
   final String profileBio;
   final String profileAvatar;
   final int profileColor;
-  final String internetCode;
   final int port;
   final String primaryIp;
   final List<NetworkAddressInfo> addresses;
@@ -53,7 +113,6 @@ class DeviceInfo {
       profileBio: (map['profileBio'] as String?) ?? '',
       profileAvatar: (map['profileAvatar'] as String?) ?? 'person',
       profileColor: ((map['profileColor'] as num?)?.toInt()) ?? 0xFF0E7490,
-      internetCode: (map['internetCode'] as String?) ?? '',
       port: ((map['port'] as num?)?.toInt()) ?? 45454,
       primaryIp: (map['primaryIp'] as String?) ?? '0.0.0.0',
       addresses: rawAddrs
@@ -126,11 +185,13 @@ class PeerDevice {
     this.isGroupOwner = false,
   });
 
+  /// Canonical unique fixed device ID (`BD-XXXX-XXXX-XXXX`) when known,
+  /// otherwise fallback identifier (e.g. IP) until `peer_info` completes.
   final String id;
   final String name;
   final String ip;
   final int port;
-  final String transport; // 'lan', 'wifi_direct', 'manual', 'internet'
+  final String transport; // 'lan', 'wifi_direct', 'manual'
   final String? deviceAddress;
   final String status;
   final int lastSeenMs;
@@ -138,11 +199,37 @@ class PeerDevice {
 
   bool get canSendDirectly => ip.isNotEmpty && ip != '0.0.0.0';
 
-  factory PeerDevice.fromMap(Map<dynamic, dynamic> map) {
+  PeerDevice copyWith({
+    String? id,
+    String? name,
+    String? ip,
+    int? port,
+    String? transport,
+    String? deviceAddress,
+    String? status,
+    int? lastSeenMs,
+    bool? isGroupOwner,
+  }) {
     return PeerDevice(
-      id: (map['id'] as String?) ?? '',
+      id: id ?? this.id,
+      name: name ?? this.name,
+      ip: ip ?? this.ip,
+      port: port ?? this.port,
+      transport: transport ?? this.transport,
+      deviceAddress: deviceAddress ?? this.deviceAddress,
+      status: status ?? this.status,
+      lastSeenMs: lastSeenMs ?? this.lastSeenMs,
+      isGroupOwner: isGroupOwner ?? this.isGroupOwner,
+    );
+  }
+
+  factory PeerDevice.fromMap(Map<dynamic, dynamic> map) {
+    final ip = (map['ip'] as String?) ?? '';
+    final rawId = (map['id'] as String?)?.trim() ?? '';
+    return PeerDevice(
+      id: rawId.isNotEmpty ? rawId : ip,
       name: (map['name'] as String?) ?? 'Android Device',
-      ip: (map['ip'] as String?) ?? '',
+      ip: ip,
       port: ((map['port'] as num?)?.toInt()) ?? 45454,
       transport: (map['transport'] as String?) ?? 'lan',
       deviceAddress: map['deviceAddress'] as String?,

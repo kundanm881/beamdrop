@@ -7,13 +7,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
- * Process-scoped owner for BeamDrop's TCP server, discovery manager, app browser,
- * and chat notification helper so they outlive Activity recreation while
- * [BeamDropService] keeps the process alive in the foreground.
+ * Process-scoped Kotlin core owning BeamDrop's permanent unique Device ID,
+ * local TCP server, NSD/Wi-Fi Direct discovery, SQLite database, notifications,
+ * app browser, and background service lifecycle.
  */
 class BeamDropRuntime private constructor(private val appContext: Context) {
 
@@ -47,11 +47,8 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     val prefs: SharedPreferences =
         appContext.getSharedPreferences(BeamProtocol.PREFS_NAME, Context.MODE_PRIVATE)
 
-    val deviceId: String = prefs.getString(BeamProtocol.KEY_DEVICE_ID, null) ?: run {
-        val generated = UUID.randomUUID().toString()
-        prefs.edit().putString(BeamProtocol.KEY_DEVICE_ID, generated).apply()
-        generated
-    }
+    /** Permanent, unique device identifier (`BD-XXXX-XXXX-XXXX`). */
+    val deviceId: String = BeamProtocol.resolveStableDeviceId(appContext, prefs)
 
     @Volatile
     var deviceName: String = run {
@@ -68,59 +65,19 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         private set
 
     @Volatile
-    var profileAvatar: String = prefs.getString(BeamProtocol.KEY_PROFILE_AVATAR, "person") ?: "person"
+    var profileAvatar: String =
+        prefs.getString(BeamProtocol.KEY_PROFILE_AVATAR, "person") ?: "person"
         private set
 
     @Volatile
     var profileColor: Int = prefs.getInt(BeamProtocol.KEY_PROFILE_COLOR, 0xFF0E7490.toInt())
         private set
 
-    @Volatile
-    var internetCode: String = run {
-        val saved = prefs.getString(BeamProtocol.KEY_INTERNET_CODE, null)
-        if (saved != null && saved.length in 7..10 && saved.all { it.isDigit() }) {
-            saved
-        } else {
-            val generated = generateNumericInternetCode()
-            prefs.edit().putString(BeamProtocol.KEY_INTERNET_CODE, generated).apply()
-            generated
-        }
-    }
-        private set
-
-    private fun generateNumericInternetCode(): String {
-        val random = java.security.SecureRandom()
-        return (10_000_000 + random.nextInt(90_000_000)).toString()
-    }
-
-    fun regenerateInternetCode(): String {
-        val generated = generateNumericInternetCode()
-        internetCode = generated
-        prefs.edit().putString(BeamProtocol.KEY_INTERNET_CODE, generated).apply()
-        transferEngine.updateInternetCode(generated)
-        return generated
-    }
-
-    fun getPairedPeersJson(): String =
-        prefs.getString(BeamProtocol.KEY_PAIRED_PEERS, "[]") ?: "[]"
-
-    fun savePairedPeersJson(json: String) {
-        prefs.edit().putString(BeamProtocol.KEY_PAIRED_PEERS, json).apply()
-    }
-
-    fun getCustomChatListsJson(): String =
-        prefs.getString(BeamProtocol.KEY_CHAT_LISTS, "[]") ?: "[]"
-
-    fun saveCustomChatListsJson(json: String) {
-        prefs.edit().putString(BeamProtocol.KEY_CHAT_LISTS, json).apply()
-    }
-
     val appBrowser: AppBrowserManager = AppBrowserManager(appContext)
     val mediaThumbnails: MediaThumbnailHelper = MediaThumbnailHelper(appContext)
     val chatNotifications: ChatNotificationHelper = ChatNotificationHelper(appContext)
     val chatDb: ChatDatabase = ChatDatabase(appContext)
     val engineHost: BeamDropEngineHost by lazy { BeamDropEngineHost(appContext, this) }
-    val networkMonitor: NetworkMonitor
     val discoveryManager: DeviceDiscoveryManager
     val transferEngine: TransferEngine
 
@@ -128,9 +85,10 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     var isUiResumed: Boolean = false
 
     @Volatile
-    var activeChatPeerIp: String? = null
+    var activeChatPeerId: String? = null
 
-    private val connectedChatPeerIps = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val connectedPeerIds = ConcurrentHashMap.newKeySet<String>()
+    private val connectedPeerIps = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var uiEventListener: ((String, Map<String, Any?>) -> Unit)? = null
@@ -143,7 +101,6 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var keepAliveWifiLock: WifiManager.WifiLock? = null
 
     init {
         discoveryManager = DeviceDiscoveryManager(
@@ -162,25 +119,58 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
             onTransferStateActive = ::setTransferLocksActive,
             isPeerConnected = ::isKnownConnectedPeer
         )
-        transferEngine.updateInternetCode(internetCode)
-        networkMonitor = NetworkMonitor(appContext) { state ->
-            dispatchEvent("networkState", state)
-        }
         ensureServerStarted()
     }
 
-    fun markChatPeerConnected(ip: String) {
-        val normalized = BeamProtocol.normalizeIp(ip)
-        if (normalized.isNotEmpty() && normalized != "0.0.0.0") {
-            connectedChatPeerIps.add(normalized)
+    fun resolveCanonicalPeerId(
+        rawPeerId: String?,
+        rawPeerIp: String?,
+        peerName: String? = null,
+        peerPort: Int = BeamProtocol.DEFAULT_PORT,
+        transport: String = "lan",
+        persistPeer: Boolean = true
+    ): String {
+        val cleanId = rawPeerId?.trim().orEmpty()
+        val cleanIp = BeamProtocol.normalizeIp(rawPeerIp)
+        val canonical = when {
+            cleanId.isNotEmpty() -> cleanId
+            cleanIp.isNotEmpty() && cleanIp != "0.0.0.0" ->
+                chatDb.findPeerIdByIp(cleanIp) ?: cleanIp
+            else -> ""
         }
+        if (persistPeer && canonical.isNotEmpty() && cleanIp.isNotEmpty() && cleanIp != "0.0.0.0") {
+            val resolvedName = peerName?.trim()?.ifEmpty { null }
+                ?: (chatDb.findPeerById(canonical)?.get("name") as? String)
+                ?: cleanIp
+            chatDb.upsertPeer(
+                deviceId = canonical,
+                name = resolvedName,
+                ip = cleanIp,
+                port = peerPort,
+                transport = transport
+            )
+            connectedPeerIds.add(canonical)
+            connectedPeerIps.add(cleanIp)
+        }
+        return canonical
+    }
+
+    fun markPeerConnected(peerId: String?, ip: String?) {
+        val cleanId = peerId?.trim().orEmpty()
+        val cleanIp = BeamProtocol.normalizeIp(ip)
+        if (cleanId.isNotEmpty()) connectedPeerIds.add(cleanId)
+        if (cleanIp.isNotEmpty() && cleanIp != "0.0.0.0") connectedPeerIps.add(cleanIp)
     }
 
     private fun isKnownConnectedPeer(ip: String, peerId: String?): Boolean {
+        val cleanId = peerId?.trim().orEmpty()
         val normalized = BeamProtocol.normalizeIp(ip)
+        if (cleanId.isNotEmpty() && (activeChatPeerId == cleanId || connectedPeerIds.contains(cleanId) || chatDb.findPeerById(cleanId) != null)) {
+            return true
+        }
         if (normalized.isEmpty() || normalized == "0.0.0.0") return false
-        return activeChatPeerIp == normalized ||
-            connectedChatPeerIps.contains(normalized) ||
+        return activeChatPeerId == normalized ||
+            connectedPeerIps.contains(normalized) ||
             discoveryManager.isConnectedPeer(normalized, peerId) ||
             transferEngine.hasHistoryWithIp(normalized)
     }
@@ -222,17 +212,8 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
             val port = transferEngine.startServer()
             discoveryManager.setServerPort(port)
             discoveryManager.startAdvertisingOnly()
-            serviceStateListener?.invoke("Listening for files & chat on port $port")
+            serviceStateListener?.invoke("Listening locally on port $port")
         }
-    }
-
-    fun updateDeviceName(rawName: String): String {
-        val updated = rawName.trim().ifBlank { deviceName }
-        deviceName = updated
-        prefs.edit().putString(BeamProtocol.KEY_DEVICE_NAME, updated).apply()
-        discoveryManager.updateDeviceName(updated)
-        transferEngine.updateDeviceName(updated)
-        return updated
     }
 
     fun updateProfile(
@@ -274,34 +255,9 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
         serviceStateListener = listener
     }
 
-    fun updateServiceStatus(text: String, keepAlive: Boolean = false) {
+    fun updateServiceStatus(text: String) {
         if (text.isNotBlank()) {
             serviceStateListener?.invoke(text)
-        }
-        setKeepAliveWifiLock(keepAlive && isBackgroundEnabled())
-    }
-
-    @Suppress("DEPRECATION")
-    private fun setKeepAliveWifiLock(active: Boolean) {
-        try {
-            if (active) {
-                if (keepAliveWifiLock == null) {
-                    val wm = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                    }
-                    keepAliveWifiLock = wm.createWifiLock(lockMode, "BeamDrop::KeepAliveWifiLock")
-                }
-                if (keepAliveWifiLock?.isHeld == false) {
-                    keepAliveWifiLock?.acquire()
-                }
-            } else {
-                if (keepAliveWifiLock?.isHeld == true) keepAliveWifiLock?.release()
-            }
-        } catch (_: Exception) {
-            // Safe guard for lock operations
         }
     }
 
@@ -314,55 +270,117 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
     }
 
     fun dispatchEvent(type: String, payload: Map<String, Any?>) {
-        if (type == "chatMessage") {
-            val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
-            if (peerIp.isNotEmpty() && peerIp != "0.0.0.0") {
-                connectedChatPeerIps.add(peerIp)
-            }
-            val peerName = (payload["peerName"] as? String) ?: peerIp
-            val peerPort =
-                (payload["peerPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT
-            val text = (payload["text"] as? String) ?: ""
-            val ts = (payload["timestampMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
-            val groupId = (payload["groupId"] as? String)?.trim()?.ifEmpty { null }
-            val groupName = (payload["groupName"] as? String)?.trim()?.ifEmpty { null }
-            // Persist incoming chat immediately even when the Flutter UI is closed.
-            if (peerIp.isNotEmpty() && text.isNotEmpty()) {
-                val threadKey = if (groupId != null) "group:$groupId" else peerIp
-                try {
-                    chatDb.upsertMessage(threadKey, payload)
-                } catch (_: Exception) {
-                    // Guard against rare DB errors during shutdown
-                }
-            }
-            val chatOpenInForeground = isUiResumed && !activeChatPeerIp.isNullOrBlank()
-            if (!chatOpenInForeground && peerIp.isNotEmpty() && text.isNotEmpty()) {
-                val notifTitle = groupName ?: peerName
-                val notifBody = if (groupName != null) "$peerName: $text" else text
-                chatNotifications.showChatNotification(peerIp, notifTitle, peerPort, notifBody, ts)
-            }
-            if (uiEventListener == null) {
-                synchronized(pendingChatMessages) {
-                    pendingChatMessages.add(payload)
-                }
-            }
-        } else if (type == "transferProgress") {
-            val status = payload["status"] as? String
-            val itemName = (payload["itemName"] as? String) ?: "file"
-            val peerName = (payload["peerName"] as? String) ?: "device"
-            if (status == "transferring") {
-                val direction = payload["direction"] as? String
-                val verb = if (direction == "send") "Sending" else "Receiving"
-                serviceStateListener?.invoke("$verb $itemName · $peerName")
-            } else if (status == "completed" || status == "failed" || status == "cancelled" || status == "declined") {
-                serviceStateListener?.invoke(
-                    "Listening for files & chat on port ${transferEngine.listeningPort}"
+        var outgoing = payload
+        when (type) {
+            "peerInfo" -> {
+                val peerIp = BeamProtocol.normalizeIp(payload["localIp"] as? String)
+                val peerPort = (payload["localPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT
+                val peerName = (payload["name"] as? String)?.trim().orEmpty()
+                val rawPeerId = (payload["deviceId"] as? String)?.trim()
+                val peerId = resolveCanonicalPeerId(
+                    rawPeerId = rawPeerId,
+                    rawPeerIp = peerIp,
+                    peerName = peerName,
+                    peerPort = peerPort
                 )
+                outgoing = payload.toMutableMap().apply {
+                    put("deviceId", peerId)
+                }
+            }
+
+            "chatMessage" -> {
+                val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
+                val peerName = (payload["peerName"] as? String) ?: peerIp
+                val peerPort = (payload["peerPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT
+                val rawPeerId = (payload["peerId"] as? String)?.trim()
+                val peerId = resolveCanonicalPeerId(
+                    rawPeerId = rawPeerId,
+                    rawPeerIp = peerIp,
+                    peerName = peerName,
+                    peerPort = peerPort
+                )
+                val text = (payload["text"] as? String) ?: ""
+                val ts = (payload["timestampMs"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                outgoing = payload.toMutableMap().apply {
+                    put("peerId", peerId)
+                    put("peerIp", peerIp)
+                }
+                if (peerId.isNotEmpty() && text.isNotEmpty()) {
+                    try {
+                        chatDb.upsertMessage(outgoing)
+                    } catch (_: Exception) {}
+                    val chatOpenInForeground = isUiResumed && !activeChatPeerId.isNullOrBlank()
+                    if (!chatOpenInForeground) {
+                        chatDb.incrementUnread(peerId)
+                        chatNotifications.showChatNotification(peerId, peerIp, peerName, peerPort, text, ts)
+                    }
+                }
+                if (uiEventListener == null) {
+                    synchronized(pendingChatMessages) {
+                        pendingChatMessages.add(outgoing)
+                    }
+                }
+            }
+
+            "callSignal" -> {
+                val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
+                val peerName = (payload["peerName"] as? String) ?: peerIp
+                val peerPort = (payload["peerPort"] as? Number)?.toInt() ?: BeamProtocol.DEFAULT_PORT
+                val rawPeerId = (payload["peerId"] as? String)?.trim()
+                val peerId = resolveCanonicalPeerId(
+                    rawPeerId = rawPeerId,
+                    rawPeerIp = peerIp,
+                    peerName = peerName,
+                    peerPort = peerPort
+                )
+                outgoing = payload.toMutableMap().apply {
+                    put("peerId", peerId)
+                    put("peerIp", peerIp)
+                }
+            }
+
+            "chatRead" -> {
+                val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
+                val rawPeerId = (payload["peerId"] as? String)?.trim()
+                val peerId = resolveCanonicalPeerId(rawPeerId, peerIp, persistPeer = false)
+                val ids = (payload["messageIds"] as? List<*>)?.filterIsInstance<String>() ?: emptyList()
+                if (ids.isNotEmpty()) {
+                    try {
+                        chatDb.markMessagesRead(ids)
+                    } catch (_: Exception) {}
+                }
+                outgoing = payload.toMutableMap().apply {
+                    put("peerId", peerId)
+                }
+            }
+
+            "chatTyping" -> {
+                val peerIp = BeamProtocol.normalizeIp(payload["peerIp"] as? String)
+                val rawPeerId = (payload["peerId"] as? String)?.trim()
+                val peerId = resolveCanonicalPeerId(rawPeerId, peerIp, persistPeer = false)
+                outgoing = payload.toMutableMap().apply {
+                    put("peerId", peerId)
+                }
+            }
+
+            "transferProgress" -> {
+                val status = payload["status"] as? String
+                val itemName = (payload["itemName"] as? String) ?: "file"
+                val peerName = (payload["peerName"] as? String) ?: "device"
+                if (status == "transferring") {
+                    val direction = payload["direction"] as? String
+                    val verb = if (direction == "send") "Sending" else "Receiving"
+                    serviceStateListener?.invoke("$verb $itemName · $peerName")
+                } else if (status == "completed" || status == "failed" || status == "cancelled" || status == "declined") {
+                    serviceStateListener?.invoke(
+                        "Listening locally on port ${transferEngine.listeningPort}"
+                    )
+                }
             }
         }
 
         val listener = uiEventListener ?: return
-        mainHandler.post { listener(type, payload) }
+        mainHandler.post { listener(type, outgoing) }
     }
 
     @Suppress("DEPRECATION")
@@ -395,25 +413,19 @@ class BeamDropRuntime private constructor(private val appContext: Context) {
                 if (wakeLock?.isHeld == true) wakeLock?.release()
                 if (wifiLock?.isHeld == true) wifiLock?.release()
             }
-        } catch (_: Exception) {
-            // Safe guard for lock operations
-        }
+        } catch (_: Exception) {}
     }
 
     private fun shutdown() {
         setTransferLocksActive(false)
-        setKeepAliveWifiLock(false)
         engineHost.destroy()
         uiEventListener = null
         serviceStateListener = null
-        networkMonitor.destroy()
         discoveryManager.destroy()
         transferEngine.destroy()
         try {
             chatDb.close()
-        } catch (_: Exception) {
-            // Ignore
-        }
+        } catch (_: Exception) {}
         backgroundExecutor.shutdownNow()
     }
 }

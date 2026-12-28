@@ -1,8 +1,8 @@
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../state/app_controller.dart';
-import '../widgets/connect_sheet.dart';
 
 class SettingsScreen extends GetView<AppController> {
   const SettingsScreen({super.key});
@@ -71,7 +71,7 @@ class SettingsScreen extends GetView<AppController> {
           ),
         ),
         const SizedBox(height: 18),
-        _sectionTitle(context, 'Internet P2P (No Server)'),
+        _sectionTitle(context, 'Permanent Device ID'),
         Card(
           elevation: 0,
           color: scheme.surfaceContainerLow,
@@ -80,21 +80,21 @@ class SettingsScreen extends GetView<AppController> {
             side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.4)),
           ),
           child: Obx(() {
-            final count = controller.internetPeers.length;
+            final id = controller.deviceInfo.value?.id ?? 'Generating...';
             return ListTile(
-              leading: Icon(
-                Icons.public_rounded,
-                color: count > 0 ? const Color(0xFF16A34A) : null,
+              leading: Icon(Icons.fingerprint_rounded, color: scheme.primary),
+              title: Text(
+                id,
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w800,
+                ),
               ),
-              title: const Text('Connect over Internet'),
-              subtitle: Text(
-                count > 0
-                    ? '$count peer(s) connected via WebRTC'
-                    : 'Pair with an 8-digit code — no server setup needed',
-              ),
-              trailing: FilledButton.tonal(
-                onPressed: () => showInternetConnectDialog(context, controller),
-                child: const Text('Connect'),
+              subtitle: const Text('Unique & fixed — never changes on restart or reinstall'),
+              trailing: IconButton(
+                tooltip: 'Copy Device ID',
+                onPressed: () => Clipboard.setData(ClipboardData(text: id)),
+                icon: const Icon(Icons.copy_rounded, size: 20),
               ),
             );
           }),

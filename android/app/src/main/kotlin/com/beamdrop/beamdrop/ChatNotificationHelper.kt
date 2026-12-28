@@ -21,6 +21,7 @@ class ChatNotificationHelper(private val context: Context) {
     companion object {
         const val CHANNEL_ID = "beamdrop_chat"
         const val CALL_CHANNEL_ID = "beamdrop_calls"
+        const val EXTRA_OPEN_CHAT_ID = "extra_open_chat_id"
         const val EXTRA_OPEN_CHAT_IP = "extra_open_chat_ip"
         const val EXTRA_OPEN_CHAT_NAME = "extra_open_chat_name"
         const val EXTRA_OPEN_CHAT_PORT = "extra_open_chat_port"
@@ -36,12 +37,12 @@ class ChatNotificationHelper(private val context: Context) {
         ConcurrentHashMap<String, MutableList<Pair<String, Long>>>()
 
     init {
-        createChannel()
+        createChannels()
     }
 
-    private fun createChannel() {
+    private fun createChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val chatChannel = NotificationChannel(
                 CHANNEL_ID,
                 "Chat Messages",
                 NotificationManager.IMPORTANCE_HIGH
@@ -49,7 +50,7 @@ class ChatNotificationHelper(private val context: Context) {
                 description = "Incoming messages from connected BeamDrop devices"
                 enableVibration(true)
             }
-            manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(chatChannel)
 
             val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
             val callChannel = NotificationChannel(
@@ -57,7 +58,7 @@ class ChatNotificationHelper(private val context: Context) {
                 "Voice & Video Calls",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Incoming voice and video calls from connected BeamDrop devices"
+                description = "Incoming local voice and video calls"
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 800, 400, 800)
                 setSound(
@@ -73,6 +74,7 @@ class ChatNotificationHelper(private val context: Context) {
     }
 
     fun showChatNotification(
+        peerKey: String,
         peerIp: String,
         peerName: String,
         peerPort: Int,
@@ -87,10 +89,11 @@ class ChatNotificationHelper(private val context: Context) {
             if (!granted) return
         }
 
+        val cleanKey = peerKey.trim().ifEmpty { BeamProtocol.normalizeIp(peerIp) }
         val normalizedIp = BeamProtocol.normalizeIp(peerIp)
-        if (normalizedIp.isEmpty()) return
+        if (cleanKey.isEmpty()) return
 
-        val history = recentMessagesByPeer.getOrPut(normalizedIp) { mutableListOf() }
+        val history = recentMessagesByPeer.getOrPut(cleanKey) { mutableListOf() }
         synchronized(history) {
             history.add(text to timestampMs)
             while (history.size > MAX_MESSAGES_PER_NOTIFICATION) {
@@ -98,9 +101,10 @@ class ChatNotificationHelper(private val context: Context) {
             }
         }
 
-        val notificationId = notificationIdFor(normalizedIp)
+        val notificationId = notificationIdFor(cleanKey)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_CHAT_ID, cleanKey)
             putExtra(EXTRA_OPEN_CHAT_IP, normalizedIp)
             putExtra(EXTRA_OPEN_CHAT_NAME, peerName)
             putExtra(EXTRA_OPEN_CHAT_PORT, peerPort)
@@ -114,12 +118,12 @@ class ChatNotificationHelper(private val context: Context) {
         )
 
         val sender = Person.Builder()
-            .setName(peerName.ifBlank { normalizedIp })
-            .setKey(normalizedIp)
+            .setName(peerName.ifBlank { normalizedIp.ifBlank { cleanKey } })
+            .setKey(cleanKey)
             .build()
 
         val style = NotificationCompat.MessagingStyle(sender)
-            .setConversationTitle(peerName.ifBlank { normalizedIp })
+            .setConversationTitle(peerName.ifBlank { normalizedIp.ifBlank { cleanKey } })
         synchronized(history) {
             for ((msgText, ts) in history) {
                 style.addMessage(msgText, ts, sender)
@@ -128,7 +132,7 @@ class ChatNotificationHelper(private val context: Context) {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle(peerName.ifBlank { normalizedIp })
+            .setContentTitle(peerName.ifBlank { normalizedIp.ifBlank { cleanKey } })
             .setContentText(text)
             .setStyle(style)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -147,18 +151,8 @@ class ChatNotificationHelper(private val context: Context) {
         }
     }
 
-    fun cancelForPeer(peerIp: String) {
-        val normalizedIp = BeamProtocol.normalizeIp(peerIp)
-        if (normalizedIp.isEmpty()) return
-        recentMessagesByPeer.remove(normalizedIp)
-        try {
-            NotificationManagerCompat.from(context).cancel(notificationIdFor(normalizedIp))
-        } catch (_: Exception) {
-            // Ignored
-        }
-    }
-
     fun showIncomingCallNotification(
+        peerId: String,
         peerIp: String,
         peerName: String,
         peerPort: Int,
@@ -172,9 +166,11 @@ class ChatNotificationHelper(private val context: Context) {
             if (!granted) return
         }
 
+        val cleanKey = peerId.trim().ifEmpty { BeamProtocol.normalizeIp(peerIp) }
         val normalizedIp = BeamProtocol.normalizeIp(peerIp)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_CHAT_ID, cleanKey)
             if (normalizedIp.isNotEmpty()) {
                 putExtra(EXTRA_OPEN_CHAT_IP, normalizedIp)
                 putExtra(EXTRA_OPEN_CHAT_NAME, peerName)
@@ -219,7 +215,18 @@ class ChatNotificationHelper(private val context: Context) {
         }
     }
 
-    private fun notificationIdFor(peerIp: String): Int {
-        return BASE_NOTIFICATION_ID + (peerIp.hashCode() and 0x0FFF)
+    fun cancelForPeer(peerKey: String) {
+        val clean = peerKey.trim()
+        if (clean.isEmpty()) return
+        recentMessagesByPeer.remove(clean)
+        try {
+            NotificationManagerCompat.from(context).cancel(notificationIdFor(clean))
+        } catch (_: Exception) {
+            // Ignored
+        }
+    }
+
+    private fun notificationIdFor(peerKey: String): Int {
+        return BASE_NOTIFICATION_ID + (peerKey.hashCode() and 0x0FFF)
     }
 }

@@ -1,8 +1,10 @@
 package com.beamdrop.beamdrop
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,6 +13,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 
 object BeamProtocol {
     const val METHOD_CHANNEL = "com.beamdrop.share/native"
@@ -32,12 +35,52 @@ object BeamProtocol {
     const val KEY_BACKGROUND_ENABLED = "background_enabled"
     const val KEY_THEME_MODE = "theme_mode"
     const val KEY_INCLUDE_SYSTEM_APPS = "include_system_apps"
-    const val KEY_INTERNET_CODE = "internet_code"
-    const val KEY_PAIRED_PEERS = "paired_peers"
-    const val KEY_CHAT_LISTS = "custom_chat_lists"
     const val KEY_HISTORY = "transfer_history"
     const val DOWNLOAD_SUBDIR = "BeamDrop"
     const val MAX_HISTORY_ITEMS = 200
+
+    /**
+     * Generates a unique, permanent device ID tied to this Android device.
+     * Uses `Settings.Secure.ANDROID_ID` (persists across restarts, clear-data,
+     * and reinstalls) hashed with SHA-256 into a readable `BD-XXXX-XXXX-XXXX`
+     * identifier. Falls back to a persisted random UUID only on rare emulators
+     * that return a null/blank or known dummy `ANDROID_ID`.
+     */
+    fun resolveStableDeviceId(context: Context, prefs: SharedPreferences): String {
+        val rawAndroidId = try {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ANDROID_ID
+            )?.trim()?.lowercase(Locale.ROOT)
+        } catch (_: Exception) {
+            null
+        }
+        val validAndroidId = !rawAndroidId.isNullOrBlank() &&
+            rawAndroidId != "9774d56d682e549c" &&
+            rawAndroidId.length >= 8
+
+        val resolved = if (validAndroidId) {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("beamdrop:$rawAndroidId".toByteArray(Charsets.UTF_8))
+            val hex = digest.joinToString("") { "%02X".format(it) }.take(12)
+            "BD-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}"
+        } else {
+            val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
+            if (!existing.isNullOrBlank()) {
+                existing
+            } else {
+                val randomHex = UUID.randomUUID().toString()
+                    .replace("-", "")
+                    .uppercase(Locale.ROOT)
+                    .take(12)
+                "BD-${randomHex.substring(0, 4)}-${randomHex.substring(4, 8)}-${randomHex.substring(8, 12)}"
+            }
+        }
+        if (prefs.getString(KEY_DEVICE_ID, null) != resolved) {
+            prefs.edit().putString(KEY_DEVICE_ID, resolved).apply()
+        }
+        return resolved
+    }
 
     fun getLocalIpv4Addresses(): List<Map<String, String>> {
         val results = mutableListOf<Map<String, String>>()

@@ -150,13 +150,7 @@ class NearbyScreen extends GetView<AppController> {
               OutlinedButton.icon(
                 onPressed: () => showManualConnectDialog(context, controller),
                 icon: const Icon(Icons.add_link_rounded),
-                label: const Text('IP'),
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton.icon(
-                onPressed: () => showInternetConnectDialog(context, controller),
-                icon: const Icon(Icons.public_rounded),
-                label: const Text('Web'),
+                label: const Text('Add IP'),
               ),
             ],
           ),
@@ -593,7 +587,7 @@ class NearbyScreen extends GetView<AppController> {
               subtitle: Text('Clear messages and shared files with ${peer.name}'),
               onTap: () {
                 Navigator.of(ctx).pop();
-                controller.clearChat(peer.ip);
+                controller.clearChat(peer.id);
                 controller.deleteTransfersForPeer(peer.ip);
               },
             ),

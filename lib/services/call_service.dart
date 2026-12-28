@@ -6,10 +6,10 @@ import 'package:get/get.dart' hide navigator;
 
 import '../models/models.dart';
 
-/// Dedicated peer-to-peer WebRTC voice & video calling engine.
-/// Uses its own [RTCPeerConnection] purely for media so it never collides with
-/// the existing DataChannel connection, and routes signaling via [sendSignal]
-/// (which works over both Local TCP and Internet WebRTC DataChannel).
+/// Pure local-network peer-to-peer WebRTC voice & video calling service.
+/// Signaling goes through Kotlin's local TCP `call_signal` frame, using
+/// `WebRtcHotspotFix` + Kotlin's `LocalStunServer` so calls work on Wi-Fi,
+/// LAN, and Android Hotspot with zero internet access.
 class CallService {
   CallService({
     required this.sendSignal,
@@ -18,7 +18,7 @@ class CallService {
     required this.onShowIncomingNotification,
     required this.onCancelIncomingNotification,
     required this.isUiInForeground,
-    this.ensureHotspotMode,
+    required this.ensureHotspotMode,
   });
 
   final Future<bool> Function(
@@ -28,12 +28,14 @@ class CallService {
   ) sendSignal;
   final Future<bool> Function(bool isVideo) requestCallPermissions;
   final void Function(
+    String peerId,
     String peerIp,
     String peerName,
     int peerPort,
     CallEventMeta event,
   ) onCallEvent;
   final void Function(
+    String peerId,
     String peerIp,
     String peerName,
     int peerPort,
@@ -41,33 +43,7 @@ class CallService {
   ) onShowIncomingNotification;
   final VoidCallback onCancelIncomingNotification;
   final bool Function() isUiInForeground;
-  final Future<bool> Function()? ensureHotspotMode;
-
-  static const _internetIceConfig = <String, dynamic>{
-    'iceServers': [
-      {'urls': 'stun:stun.l.google.com:19302'},
-      {'urls': 'stun:stun1.l.google.com:19302'},
-      {'urls': 'stun:stun.cloudflare.com:3478'},
-    ],
-  };
-
-  Map<String, dynamic> _buildLocalIceConfig() {
-    final stunIp = _remoteLocalIp;
-    final stunPort = _remoteStunPort;
-    final iceServers = <Map<String, dynamic>>[
-      if (stunIp != null &&
-          stunIp.isNotEmpty &&
-          stunIp != '0.0.0.0' &&
-          !stunIp.startsWith('webrtc:') &&
-          stunPort > 0)
-        {'urls': 'stun:$stunIp:$stunPort'},
-    ];
-    return <String, dynamic>{
-      'iceServers': iceServers,
-      'iceTransportPolicy': 'all',
-      'candidateNetworkPolicy': 'all',
-    };
-  }
+  final Future<bool> Function() ensureHotspotMode;
 
   final activeCall = Rxn<ActiveCallSnapshot>();
   final hasLocalStream = false.obs;
@@ -81,13 +57,10 @@ class CallService {
   MediaStream? _localStream;
   MediaStream? _remoteStream;
   bool _remoteDescSet = false;
-  final List<RTCIceCandidate> _pendingRemoteIce = [];
-  String? _remoteLocalIp;
   int _remoteStunPort = 0;
-  Future<void> _signalQueue = Future.value();
+  final List<RTCIceCandidate> _pendingRemoteIce = [];
 
   Timer? _ringTimer;
-  Timer? _connectingTimer;
   Timer? _durationTimer;
   Timer? _endedDismissTimer;
   bool _finalized = false;
@@ -95,36 +68,24 @@ class CallService {
 
   bool get isCallActive => activeCall.value?.isActive ?? false;
 
-  String newCallId() => _newCallId();
-
   Future<void> _ensureRenderers() async {
-    if (!_renderersInitialized) {
-      await localRenderer.initialize();
-      await remoteRenderer.initialize();
-      _renderersInitialized = true;
-    }
-    // Apply hotspot fix BEFORE getUserMedia creates tracks so local tracks
-    // and RTCPeerConnection always come from the same PeerConnectionFactory.
-    final patched = await ensureHotspotMode?.call();
-    if (patched != null) {
-      debugPrint('[Call] ensureHotspotMode -> $patched');
-    }
+    if (_renderersInitialized) return;
+    await localRenderer.initialize();
+    await remoteRenderer.initialize();
+    _renderersInitialized = true;
   }
 
-  Future<bool> startCall(
-    PeerDevice peer, {
-    required bool isVideo,
-    String? callId,
-  }) async {
+  Future<bool> startCall(PeerDevice peer, {required bool isVideo}) async {
     if (isCallActive) return false;
     final granted = await requestCallPermissions(isVideo);
     if (!granted) {
       onCallEvent(
+        peer.id,
         peer.ip,
         peer.name,
         peer.port,
         CallEventMeta(
-          callId: callId ?? _newCallId(),
+          callId: _newCallId(),
           isVideo: isVideo,
           direction: 'outgoing',
           outcome: 'failed',
@@ -134,19 +95,13 @@ class CallService {
     }
 
     _resetCallInternals();
-    final resolvedCallId = (callId != null && callId.isNotEmpty)
-        ? callId
-        : _newCallId();
-    final isInternet = peer.transport == 'internet' || peer.ip.startsWith('webrtc:');
-    if (!isInternet && peer.ip.isNotEmpty && peer.ip != '0.0.0.0') {
-      _remoteLocalIp = peer.ip;
-    }
+    final callId = _newCallId();
     activeCall.value = ActiveCallSnapshot(
-      callId: resolvedCallId,
+      callId: callId,
+      peerId: peer.id,
       peerIp: peer.ip,
       peerName: peer.name,
       peerPort: peer.port,
-      transport: isInternet ? 'internet' : 'local',
       isVideo: isVideo,
       isOutgoing: true,
       phase: CallPhase.outgoingRinging,
@@ -160,7 +115,7 @@ class CallService {
 
       final sent = await sendSignal(peer.ip, peer.port, {
         'kind': 'invite',
-        'callId': resolvedCallId,
+        'callId': callId,
         'isVideo': isVideo,
       });
       if (!sent) {
@@ -196,19 +151,15 @@ class CallService {
     }
 
     activeCall.value = call.copyWith(phase: CallPhase.connecting);
-    _startConnectingTimeout();
 
     try {
       await _ensureRenderers();
       await _acquireLocalMedia(isVideo: call.isVideo);
       await Helper.setSpeakerphoneOn(call.isVideo);
-      final sent = await sendSignal(call.peerIp, call.peerPort, {
+      await sendSignal(call.peerIp, call.peerPort, {
         'kind': 'accept',
         'callId': call.callId,
       });
-      if (!sent) {
-        await _finishCall(outcome: 'failed', statusNote: 'Peer unreachable');
-      }
     } catch (e) {
       debugPrint('[Call] Failed to accept call: $e');
       await sendSignal(call.peerIp, call.peerPort, {
@@ -282,9 +233,7 @@ class CallService {
     if (tracks.isEmpty) return;
     try {
       await Helper.switchCamera(tracks.first);
-    } catch (_) {
-      // Ignore on devices without secondary camera
-    }
+    } catch (_) {}
   }
 
   Future<void> toggleSpeaker() async {
@@ -298,73 +247,29 @@ class CallService {
   }
 
   Future<void> handleRemoteSignal({
+    required String peerId,
     required String peerIp,
     required String peerName,
     required int peerPort,
-    String transport = 'local',
-    String? localIp,
-    int peerStunPort = 0,
-    required Map<String, dynamic> signal,
-  }) {
-    final next = _signalQueue.then(
-      (_) => _handleRemoteSignalSerial(
-        peerIp: peerIp,
-        peerName: peerName,
-        peerPort: peerPort,
-        transport: transport,
-        localIp: localIp,
-        peerStunPort: peerStunPort,
-        signal: signal,
-      ),
-    );
-    _signalQueue = next.catchError((Object e) {
-      debugPrint('[Call] signal queue error: $e');
-    });
-    return next;
-  }
-
-  Future<void> _handleRemoteSignalSerial({
-    required String peerIp,
-    required String peerName,
-    required int peerPort,
-    String transport = 'local',
-    String? localIp,
     int peerStunPort = 0,
     required Map<String, dynamic> signal,
   }) async {
     final kind = (signal['kind'] as String?) ?? '';
     final callId = (signal['callId'] as String?) ?? '';
     if (kind.isEmpty || callId.isEmpty) return;
-    debugPrint(
-      '[Call] recv $kind ($callId) from $peerIp:$peerPort '
-      'localIp=${localIp ?? '-'} stun=$peerStunPort [$transport]',
-    );
+    if (peerStunPort > 0) _remoteStunPort = peerStunPort;
 
     final current = activeCall.value;
-    if (current != null && current.callId == callId) {
-      if (localIp != null &&
-          localIp.isNotEmpty &&
-          localIp != '0.0.0.0' &&
-          !localIp.startsWith('webrtc:')) {
-        _remoteLocalIp = localIp;
-      }
-      if (peerStunPort > 0) {
-        _remoteStunPort = peerStunPort;
-      }
-    }
-
     switch (kind) {
       case 'invite':
         final isVideo = (signal['isVideo'] as bool?) ?? false;
         if (current != null && current.isActive) {
           if (current.callId == callId) return;
           unawaited(
-            sendSignal(peerIp, peerPort, {
-              'kind': 'busy',
-              'callId': callId,
-            }),
+            sendSignal(peerIp, peerPort, {'kind': 'busy', 'callId': callId}),
           );
           onCallEvent(
+            peerId,
             peerIp,
             peerName,
             peerPort,
@@ -378,21 +283,13 @@ class CallService {
           return;
         }
         _resetCallInternals();
-        if (localIp != null &&
-            localIp.isNotEmpty &&
-            localIp != '0.0.0.0' &&
-            !localIp.startsWith('webrtc:')) {
-          _remoteLocalIp = localIp;
-        }
-        if (peerStunPort > 0) {
-          _remoteStunPort = peerStunPort;
-        }
+        if (peerStunPort > 0) _remoteStunPort = peerStunPort;
         activeCall.value = ActiveCallSnapshot(
           callId: callId,
+          peerId: peerId,
           peerIp: peerIp,
           peerName: peerName,
           peerPort: peerPort,
-          transport: transport == 'internet' ? 'internet' : 'local',
           isVideo: isVideo,
           isOutgoing: false,
           phase: CallPhase.incomingRinging,
@@ -400,7 +297,7 @@ class CallService {
           isSpeakerOn: isVideo,
         );
         if (!isUiInForeground()) {
-          onShowIncomingNotification(peerIp, peerName, peerPort, isVideo);
+          onShowIncomingNotification(peerId, peerIp, peerName, peerPort, isVideo);
         }
         _startRingTimeout(isOutgoing: false);
         break;
@@ -412,7 +309,6 @@ class CallService {
         _ringTimer?.cancel();
         _ringTimer = null;
         activeCall.value = current.copyWith(phase: CallPhase.connecting);
-        _startConnectingTimeout();
         await _createAndSendOffer(current);
         break;
 
@@ -441,15 +337,15 @@ class CallService {
         if (current == null || current.callId != callId) return;
         final cand = (signal['candidate'] as String?) ?? '';
         if (cand.isEmpty) return;
-        final sdpMid = signal['sdpMid'] as String?;
-        final sdpMLineIndex = (signal['sdpMLineIndex'] as num?)?.toInt();
-        final rtcCand = RTCIceCandidate(cand, sdpMid, sdpMLineIndex);
+        final rtcCand = RTCIceCandidate(
+          cand,
+          signal['sdpMid'] as String?,
+          (signal['sdpMLineIndex'] as num?)?.toInt(),
+        );
         if (_pc != null && _remoteDescSet) {
           try {
             await _pc!.addCandidate(rtcCand);
-          } catch (e) {
-            debugPrint('[Call] addCandidate error: $e');
-          }
+          } catch (_) {}
         } else {
           _pendingRemoteIce.add(rtcCand);
         }
@@ -486,15 +382,14 @@ class CallService {
   }
 
   Future<void> _acquireLocalMedia({required bool isVideo}) async {
-    final audioConstraints = <String, dynamic>{
-      'echoCancellation': true,
-      'noiseSuppression': true,
-      'autoGainControl': true,
-    };
     MediaStream stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
-        'audio': audioConstraints,
+        'audio': {
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+        },
         'video': isVideo
             ? {
                 'facingMode': 'user',
@@ -506,7 +401,6 @@ class CallService {
       });
     } catch (e) {
       if (!isVideo) rethrow;
-      debugPrint('[Call] Retrying getUserMedia with basic video constraint: $e');
       stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
         'audio': true,
         'video': {'facingMode': 'user'},
@@ -522,12 +416,16 @@ class CallService {
   Future<RTCPeerConnection> _createMediaPeerConnection(
     ActiveCallSnapshot call,
   ) async {
-    final iceConfig =
-        call.transport == 'local' ? _buildLocalIceConfig() : _internetIceConfig;
-    debugPrint(
-      '[Call] Creating media PC (${call.transport}) for ${call.callId} '
-      'iceConfig=$iceConfig',
-    );
+    await ensureHotspotMode();
+    final iceConfig = <String, dynamic>{
+      'iceServers': _remoteStunPort > 0
+          ? [
+              {'urls': 'stun:${call.peerIp}:$_remoteStunPort'},
+            ]
+          : <Map<String, dynamic>>[],
+      'iceTransportPolicy': 'all',
+      'candidateNetworkPolicy': 'all',
+    };
     final pc = await createPeerConnection(iceConfig);
     _pc = pc;
     _remoteDescSet = false;
@@ -539,17 +437,9 @@ class CallService {
       }
     }
 
-    pc.onIceGatheringState = (state) {
-      debugPrint('[Call] ICE gathering state: $state');
-    };
-
     pc.onIceCandidate = (candidate) {
       final c = candidate.candidate;
-      if (c == null || c.isEmpty) {
-        debugPrint('[Call] ICE gathering complete');
-        return;
-      }
-      debugPrint('[Call] local ICE candidate: $c');
+      if (c == null || c.isEmpty) return;
       final active = activeCall.value;
       if (active == null || active.callId != call.callId) return;
       unawaited(
@@ -564,7 +454,6 @@ class CallService {
     };
 
     pc.onTrack = (event) {
-      debugPrint('[Call] onTrack kind=${event.track.kind} streams=${event.streams.length}');
       if (event.streams.isNotEmpty) {
         _remoteStream = event.streams.first;
         remoteRenderer.srcObject = _remoteStream;
@@ -581,7 +470,6 @@ class CallService {
     pc.onIceConnectionState = (state) {
       final current = activeCall.value;
       if (current == null || current.callId != call.callId) return;
-      debugPrint('[Call] ICE state: $state');
       switch (state) {
         case RTCIceConnectionState.RTCIceConnectionStateConnected:
         case RTCIceConnectionState.RTCIceConnectionStateCompleted:
@@ -608,7 +496,6 @@ class CallService {
     pc.onConnectionState = (state) {
       final current = activeCall.value;
       if (current == null || current.callId != call.callId) return;
-      debugPrint('[Call] PC state: $state');
       switch (state) {
         case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
           _onCallConnected();
@@ -620,7 +507,10 @@ class CallService {
           break;
         case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
           unawaited(
-            _finishCall(outcome: _connectedAt != null ? 'answered' : 'failed', statusNote: 'Connection lost'),
+            _finishCall(
+              outcome: _connectedAt != null ? 'answered' : 'failed',
+              statusNote: 'Connection lost',
+            ),
           );
           break;
         default:
@@ -634,14 +524,11 @@ class CallService {
   Future<void> _createAndSendOffer(ActiveCallSnapshot call) async {
     try {
       final pc = await _createMediaPeerConnection(call);
-      if (_finalized || activeCall.value?.callId != call.callId) return;
       final offer = await pc.createOffer({
         'offerToReceiveAudio': true,
         'offerToReceiveVideo': call.isVideo,
       });
-      if (_finalized || activeCall.value?.callId != call.callId) return;
       await pc.setLocalDescription(offer);
-      if (_finalized || activeCall.value?.callId != call.callId) return;
       final sent = await sendSignal(call.peerIp, call.peerPort, {
         'kind': 'offer',
         'callId': call.callId,
@@ -662,26 +549,19 @@ class CallService {
   ) async {
     try {
       final pc = _pc ?? await _createMediaPeerConnection(call);
-      if (_finalized || activeCall.value?.callId != call.callId) return;
       await pc.setRemoteDescription(RTCSessionDescription(offerSdp, 'offer'));
       _remoteDescSet = true;
       await _flushPendingIce();
-      if (_finalized || activeCall.value?.callId != call.callId) return;
       final answer = await pc.createAnswer({
         'offerToReceiveAudio': true,
         'offerToReceiveVideo': call.isVideo,
       });
-      if (_finalized || activeCall.value?.callId != call.callId) return;
       await pc.setLocalDescription(answer);
-      if (_finalized || activeCall.value?.callId != call.callId) return;
-      final sent = await sendSignal(call.peerIp, call.peerPort, {
+      await sendSignal(call.peerIp, call.peerPort, {
         'kind': 'answer',
         'callId': call.callId,
         'sdp': answer.sdp,
       });
-      if (!sent) {
-        await _finishCall(outcome: 'failed', statusNote: 'Peer unreachable');
-      }
     } catch (e) {
       debugPrint('[Call] Answer error: $e');
       await _finishCall(outcome: 'failed', statusNote: 'Call failed');
@@ -695,17 +575,13 @@ class CallService {
       final cand = _pendingRemoteIce.removeAt(0);
       try {
         await pc.addCandidate(cand);
-      } catch (e) {
-        debugPrint('[Call] flush addCandidate error: $e');
-      }
+      } catch (_) {}
     }
   }
 
   void _onCallConnected() {
     final current = activeCall.value;
     if (current == null || _finalized) return;
-    _connectingTimer?.cancel();
-    _connectingTimer = null;
     if (_connectedAt == null) {
       _connectedAt = DateTime.now();
       _durationTimer?.cancel();
@@ -718,23 +594,8 @@ class CallService {
         );
       });
     }
-    activeCall.value = current.copyWith(phase: CallPhase.connected, clearNote: true);
-  }
-
-  void _startConnectingTimeout() {
-    _connectingTimer?.cancel();
-    _connectingTimer = Timer(const Duration(seconds: 15), () {
-      final call = activeCall.value;
-      if (call == null || !call.isActive || _connectedAt != null) return;
-      debugPrint('[Call] Connecting timed out for ${call.callId}');
-      unawaited(
-        sendSignal(call.peerIp, call.peerPort, {
-          'kind': 'end',
-          'callId': call.callId,
-        }),
-      );
-      unawaited(_finishCall(outcome: 'failed', statusNote: 'Connection timed out'));
-    });
+    activeCall.value =
+        current.copyWith(phase: CallPhase.connected, clearNote: true);
   }
 
   void _startRingTimeout({required bool isOutgoing}) {
@@ -765,8 +626,6 @@ class CallService {
     _finalized = true;
     _ringTimer?.cancel();
     _ringTimer = null;
-    _connectingTimer?.cancel();
-    _connectingTimer = null;
     _durationTimer?.cancel();
     _durationTimer = null;
     onCancelIncomingNotification();
@@ -783,6 +642,7 @@ class CallService {
         statusNote: statusNote,
       );
       onCallEvent(
+        call.peerId,
         call.peerIp,
         call.peerName,
         call.peerPort,
@@ -809,15 +669,12 @@ class CallService {
   void _resetCallInternals() {
     _ringTimer?.cancel();
     _ringTimer = null;
-    _connectingTimer?.cancel();
-    _connectingTimer = null;
     _durationTimer?.cancel();
     _durationTimer = null;
     _endedDismissTimer?.cancel();
     _endedDismissTimer = null;
     _pendingRemoteIce.clear();
     _remoteDescSet = false;
-    _remoteLocalIp = null;
     _remoteStunPort = 0;
     _finalized = false;
     _connectedAt = null;

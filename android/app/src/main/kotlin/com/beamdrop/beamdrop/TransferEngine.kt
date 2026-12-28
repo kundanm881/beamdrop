@@ -53,9 +53,6 @@ class TransferEngine(
     var listeningPort: Int = BeamProtocol.DEFAULT_PORT
         private set
 
-    @Volatile
-    private var internetCode: String = prefs.getString(BeamProtocol.KEY_INTERNET_CODE, "") ?: ""
-
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pauseMonitors = ConcurrentHashMap<String, Any>()
@@ -72,10 +69,6 @@ class TransferEngine(
 
     fun updateDeviceName(name: String) {
         deviceName = name.trim().ifBlank { "BeamDrop Device" }
-    }
-
-    fun updateInternetCode(code: String) {
-        internetCode = code.trim()
     }
 
     fun hasHistoryWithIp(ip: String): Boolean {
@@ -568,9 +561,6 @@ class TransferEngine(
         targetPort: Int,
         messageId: String,
         text: String,
-        groupId: String? = null,
-        groupName: String? = null,
-        groupMembers: List<Map<String, Any?>>? = null,
         onResult: (Boolean, String?, String?) -> Unit
     ) {
         val cleanIp = BeamProtocol.normalizeIp(targetIp)
@@ -592,21 +582,6 @@ class TransferEngine(
             put("senderPort", listeningPort)
             put("text", cleanText.take(4000))
             put("timestampMs", System.currentTimeMillis())
-            if (!groupId.isNullOrBlank()) {
-                put("groupId", groupId)
-                put("groupName", groupName ?: "Group Chat")
-                if (!groupMembers.isNullOrEmpty()) {
-                    val arr = JSONArray()
-                    groupMembers.forEach { m ->
-                        val obj = JSONObject()
-                        obj.put("ip", BeamProtocol.normalizeIp(m["ip"] as? String))
-                        obj.put("name", (m["name"] as? String) ?: "")
-                        obj.put("port", ((m["port"] as? Number)?.toInt()) ?: BeamProtocol.DEFAULT_PORT)
-                        arr.put(obj)
-                    }
-                    put("groupMembers", arr)
-                }
-            }
         }
         sendChatFrame(
             targetIp = cleanIp,
@@ -699,7 +674,6 @@ class TransferEngine(
             put("senderId", deviceId)
             put("senderName", deviceName)
             put("senderPort", listeningPort)
-            put("internetCode", internetCode)
             put("localIp", BeamProtocol.primaryIp())
         }
         sendChatFrame(
@@ -717,8 +691,7 @@ class TransferEngine(
                         "deviceId" to ack.optString("senderId", ""),
                         "name" to ack.optString("senderName", ""),
                         "localIp" to remoteIp,
-                        "localPort" to ack.optInt("senderPort", targetPort),
-                        "internetCode" to ack.optString("internetCode", "")
+                        "localPort" to ack.optInt("senderPort", targetPort)
                     )
                 )
             } else {
@@ -1082,7 +1055,6 @@ class TransferEngine(
         val remoteDeviceId = manifest.optString("senderId", "").trim()
         val remoteName = manifest.optString("senderName", "").trim().ifEmpty { senderIp }
         val remotePort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
-        val remoteInternetCode = manifest.optString("internetCode", "").trim()
         val reportedLocalIp = BeamProtocol.normalizeIp(manifest.optString("localIp", ""))
             .ifEmpty { senderIp }
         writeJsonFrame(out, JSONObject().apply {
@@ -1090,7 +1062,6 @@ class TransferEngine(
             put("senderId", deviceId)
             put("senderName", deviceName)
             put("senderPort", listeningPort)
-            put("internetCode", internetCode)
             put("localIp", BeamProtocol.primaryIp())
         })
         onEvent(
@@ -1099,8 +1070,7 @@ class TransferEngine(
                 "deviceId" to remoteDeviceId,
                 "name" to remoteName,
                 "localIp" to if (senderIp != "0.0.0.0") senderIp else reportedLocalIp,
-                "localPort" to remotePort,
-                "internetCode" to remoteInternetCode
+                "localPort" to remotePort
             )
         )
     }
@@ -1110,6 +1080,7 @@ class TransferEngine(
         senderIp: String,
         out: DataOutputStream
     ) {
+        val remoteId = manifest.optString("senderId", "").trim()
         val remoteName = manifest.optString("senderName", "").trim().ifEmpty { senderIp }
         val remotePort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
         val remoteStunPort = manifest.optInt("senderStunPort", 0)
@@ -1122,11 +1093,12 @@ class TransferEngine(
         if (signalObj == null) return
         android.util.Log.d(
             "BeamDropCall",
-            "recv callSignal kind=${signalObj.optString("kind")} from $senderIp:$remotePort (stun=$remoteStunPort)"
+            "recv callSignal kind=${signalObj.optString("kind")} from $remoteId ($senderIp:$remotePort stun=$remoteStunPort)"
         )
         onEvent(
             "callSignal",
             mapOf(
+                "peerId" to remoteId.ifEmpty { senderIp },
                 "peerIp" to senderIp,
                 "peerName" to remoteName,
                 "peerPort" to remotePort,
@@ -1142,6 +1114,7 @@ class TransferEngine(
         out: DataOutputStream
     ) {
         val messageId = manifest.optString("messageId", UUID.randomUUID().toString())
+        val senderId = manifest.optString("senderId", "").trim()
         val senderName = manifest.optString("senderName", "Device")
         val senderPort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
         val text = manifest.optString("text", "").trim().take(4000)
@@ -1159,43 +1132,22 @@ class TransferEngine(
         writeJsonFrame(out, JSONObject().apply {
             put("ok", true)
             put("messageId", messageId)
+            put("senderId", deviceId)
             put("status", "received")
         })
-
-        val groupId = manifest.optString("groupId", "").trim().ifEmpty { null }
-        val groupName = manifest.optString("groupName", "").trim().ifEmpty { null }
-        val rawMembers = manifest.optJSONArray("groupMembers")
-        val groupMembers = if (rawMembers != null && rawMembers.length() > 0) {
-            val out = mutableListOf<Map<String, Any?>>()
-            for (i in 0 until rawMembers.length()) {
-                val obj = rawMembers.optJSONObject(i) ?: continue
-                val mip = BeamProtocol.normalizeIp(obj.optString("ip", ""))
-                if (mip.isEmpty()) continue
-                out.add(
-                    mapOf(
-                        "ip" to mip,
-                        "name" to obj.optString("name", mip),
-                        "port" to obj.optInt("port", BeamProtocol.DEFAULT_PORT)
-                    )
-                )
-            }
-            out
-        } else null
 
         emitEvent(
             "chatMessage",
             mapOf(
                 "id" to messageId,
+                "peerId" to senderId.ifEmpty { senderIp },
                 "peerIp" to senderIp,
                 "peerName" to senderName,
                 "peerPort" to senderPort,
                 "text" to text,
                 "direction" to "received",
                 "timestampMs" to timestampMs,
-                "status" to "received",
-                "groupId" to groupId,
-                "groupName" to groupName,
-                "groupMembers" to groupMembers
+                "status" to "received"
             )
         )
     }
@@ -1205,6 +1157,7 @@ class TransferEngine(
         senderIp: String,
         out: DataOutputStream
     ) {
+        val senderId = manifest.optString("senderId", "").trim()
         val rawIds = manifest.optJSONArray("messageIds") ?: JSONArray()
         val messageIds = mutableListOf<String>()
         for (i in 0 until rawIds.length()) {
@@ -1218,6 +1171,7 @@ class TransferEngine(
             emitEvent(
                 "chatRead",
                 mapOf(
+                    "peerId" to senderId.ifEmpty { senderIp },
                     "peerIp" to senderIp,
                     "messageIds" to messageIds,
                     "readAtMs" to manifest.optLong("readAtMs", System.currentTimeMillis())
@@ -1231,6 +1185,7 @@ class TransferEngine(
         senderIp: String,
         out: DataOutputStream
     ) {
+        val senderId = manifest.optString("senderId", "").trim()
         val senderName = manifest.optString("senderName", "Device")
         val senderPort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
         val isTyping = manifest.optBoolean("isTyping", false)
@@ -1240,6 +1195,7 @@ class TransferEngine(
         emitEvent(
             "chatTyping",
             mapOf(
+                "peerId" to senderId.ifEmpty { senderIp },
                 "peerIp" to senderIp,
                 "peerName" to senderName,
                 "peerPort" to senderPort,

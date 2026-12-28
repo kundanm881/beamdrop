@@ -52,7 +52,9 @@ class CallEventMeta {
       case 'declined':
         return direction == 'outgoing' ? 'Call declined' : 'Declined';
       case 'cancelled':
-        return direction == 'outgoing' ? 'No answer' : 'Missed ${isVideo ? 'video' : 'voice'} call';
+        return direction == 'outgoing'
+            ? 'No answer'
+            : 'Missed ${isVideo ? 'video' : 'voice'} call';
       case 'busy':
         return 'Busy';
       case 'failed':
@@ -84,10 +86,10 @@ class CallEventMeta {
 class ActiveCallSnapshot {
   const ActiveCallSnapshot({
     required this.callId,
+    required this.peerId,
     required this.peerIp,
     required this.peerName,
     required this.peerPort,
-    required this.transport,
     required this.isVideo,
     required this.isOutgoing,
     required this.phase,
@@ -100,10 +102,10 @@ class ActiveCallSnapshot {
   });
 
   final String callId;
+  final String peerId;
   final String peerIp;
   final String peerName;
   final int peerPort;
-  final String transport; // 'local' or 'internet'
   final bool isVideo;
   final bool isOutgoing;
   final CallPhase phase;
@@ -148,15 +150,14 @@ class ActiveCallSnapshot {
     bool? remoteVideoEnabled,
     String? statusNote,
     bool clearNote = false,
-    bool? isVideo,
   }) {
     return ActiveCallSnapshot(
       callId: callId,
+      peerId: peerId,
       peerIp: peerIp,
       peerName: peerName,
       peerPort: peerPort,
-      transport: transport,
-      isVideo: isVideo ?? this.isVideo,
+      isVideo: isVideo,
       isOutgoing: isOutgoing,
       phase: phase ?? this.phase,
       durationSeconds: durationSeconds ?? this.durationSeconds,
