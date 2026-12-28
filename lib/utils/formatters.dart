@@ -104,13 +104,33 @@ bool isInstallableApk(String kind, String mimeType, String name) {
 
 String transportLabel(String transport) {
   switch (transport) {
+    case 'internet':
+      return 'Internet';
     case 'wifi_direct':
       return 'Wi-Fi Direct';
     case 'manual':
       return 'Manual IP';
     default:
-      return 'Wi-Fi / LAN';
+      return 'Local';
   }
+}
+
+final RegExp _deviceIdRegex = RegExp(r'^BD-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$');
+
+String normalizeDeviceId(String raw) {
+  final upper = raw.trim().toUpperCase();
+  if (upper.isEmpty) return '';
+  final stripped = upper.replaceAll(RegExp(r'[^0-9A-F]'), '');
+  final hex = (upper.startsWith('BD') && stripped.length == 14 && stripped.startsWith('BD'))
+      ? stripped.substring(2)
+      : (stripped.length == 12 ? stripped : '');
+  if (hex.length != 12) return '';
+  return 'BD-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}';
+}
+
+bool isValidDeviceId(String input) {
+  final normalized = normalizeDeviceId(input);
+  return normalized.isNotEmpty && _deviceIdRegex.hasMatch(normalized);
 }
 
 bool isValidIpv4(String input) {
@@ -136,10 +156,12 @@ class ParsedConnectionInfo {
   final int port;
   final String name;
   final String? id;
+
+  bool get hasIp => ip.isNotEmpty && ip != '0.0.0.0';
 }
 
-/// Parses a scanned BeamDrop QR payload (`beamdrop://connect?ip=...&port=...&name=...&id=...`,
-/// `ip:port`, or plain IPv4).
+/// Parses a scanned BeamDrop QR payload (`beamdrop://connect?ip=...&port=...&name=...&id=...`),
+/// a permanent Device ID (`BD-XXXX-XXXX-XXXX`), `ip:port`, or plain IPv4.
 ParsedConnectionInfo? parseConnectionCode(
   String raw, {
   int defaultPort = 45454,
@@ -150,19 +172,32 @@ ParsedConnectionInfo? parseConnectionCode(
   if (trimmed.startsWith('beamdrop://')) {
     final uri = Uri.tryParse(trimmed);
     if (uri == null || uri.host != 'connect') return null;
-    final ip = uri.queryParameters['ip']?.trim() ?? '';
-    if (!isValidIpv4(ip) || ip == '0.0.0.0') return null;
+    final rawIp = uri.queryParameters['ip']?.trim() ?? '';
+    final hasValidIp = isValidIpv4(rawIp) && rawIp != '0.0.0.0';
+    final rawId = uri.queryParameters['id']?.trim() ?? '';
+    final normalizedId = normalizeDeviceId(rawId);
+    final effectiveId = normalizedId.isNotEmpty ? normalizedId : (rawId.isNotEmpty ? rawId : null);
+    if (!hasValidIp && effectiveId == null) return null;
     final parsedPort = int.tryParse(uri.queryParameters['port']?.trim() ?? '');
     final port = (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535)
         ? parsedPort
         : defaultPort;
     final rawName = uri.queryParameters['name']?.trim() ?? '';
-    final id = uri.queryParameters['id']?.trim();
     return ParsedConnectionInfo(
-      ip: ip,
+      ip: hasValidIp ? rawIp : '0.0.0.0',
       port: port,
-      name: rawName.isEmpty ? ip : rawName,
-      id: (id != null && id.isNotEmpty) ? id : null,
+      name: rawName.isEmpty ? (hasValidIp ? rawIp : effectiveId!) : rawName,
+      id: effectiveId,
+    );
+  }
+
+  final normalizedId = normalizeDeviceId(trimmed);
+  if (normalizedId.isNotEmpty) {
+    return ParsedConnectionInfo(
+      ip: '0.0.0.0',
+      port: defaultPort,
+      name: normalizedId,
+      id: normalizedId,
     );
   }
 

@@ -223,9 +223,9 @@ class SettingsScreen extends GetView<AppController> {
                 const Divider(height: 1),
                 const ListTile(
                   leading: Icon(Icons.verified_user_rounded),
-                  title: Text('Transfer Protocol'),
+                  title: Text('Protocols & Calls'),
                   subtitle: Text(
-                    'Framed TCP · 64 KB chunks · NSD mDNS · SHA-256 checksum',
+                    'Framed TCP (64 KB) · Device ID Signaling · WebRTC Voice/Video · SHA-256',
                   ),
                 ),
                 const Divider(height: 1),

@@ -72,7 +72,11 @@ class NearbyScreen extends GetView<AppController> {
                             const SizedBox(width: 6),
                             Text(
                               running
-                                  ? 'Visible · ${info?.primaryIp ?? 'LAN'}'
+                                  ? (info != null &&
+                                          info.primaryIp.isNotEmpty &&
+                                          info.primaryIp != '0.0.0.0'
+                                      ? 'Visible · ${info.primaryIp}'
+                                      : 'Online · Device ID Ready')
                                   : 'Offline',
                               style: Theme.of(context)
                                   .textTheme
@@ -150,7 +154,7 @@ class NearbyScreen extends GetView<AppController> {
               OutlinedButton.icon(
                 onPressed: () => showManualConnectDialog(context, controller),
                 icon: const Icon(Icons.add_link_rounded),
-                label: const Text('Add IP'),
+                label: const Text('Enter ID'),
               ),
             ],
           ),

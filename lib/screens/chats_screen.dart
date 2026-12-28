@@ -53,7 +53,7 @@ class ChatsScreen extends GetView<AppController> {
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  'No local chats yet',
+                  'No chats yet',
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w700,
                       ),
@@ -82,7 +82,7 @@ class ChatsScreen extends GetView<AppController> {
                       onPressed: () =>
                           showManualConnectDialog(context, controller),
                       icon: const Icon(Icons.add_link_rounded),
-                      label: const Text('Add IP'),
+                      label: const Text('Enter ID'),
                     ),
                   ],
                 ),
@@ -109,11 +109,13 @@ class ChatsScreen extends GetView<AppController> {
     final lastMessage = activity.lastMessage;
     final unread = controller.unreadChatCountFor(peer.id);
     final typing = controller.isPeerTyping(peer.id);
-    final badgeColor = peer.transport == 'wifi_direct'
-        ? const Color(0xFF8B5CF6)
-        : (peer.transport == 'manual'
-            ? const Color(0xFFF59E0B)
-            : const Color(0xFF0E7490));
+    final badgeColor = peer.isInternet
+        ? const Color(0xFF6366F1)
+        : (peer.transport == 'wifi_direct'
+            ? const Color(0xFF8B5CF6)
+            : (peer.transport == 'manual'
+                ? const Color(0xFFF59E0B)
+                : const Color(0xFF0E7490)));
     final readColor = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
 
     return Material(
@@ -211,11 +213,16 @@ class ChatsScreen extends GetView<AppController> {
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.wifi_rounded,
-                                  size: 10, color: badgeColor),
+                              Icon(
+                                peer.isInternet
+                                    ? Icons.public_rounded
+                                    : Icons.wifi_rounded,
+                                size: 10,
+                                color: badgeColor,
+                              ),
                               const SizedBox(width: 3),
                               Text(
-                                'Local',
+                                peer.isInternet ? 'Internet' : 'Local',
                                 style: TextStyle(
                                   fontSize: 9.5,
                                   fontWeight: FontWeight.w700,

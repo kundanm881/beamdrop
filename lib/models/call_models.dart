@@ -93,6 +93,7 @@ class ActiveCallSnapshot {
     required this.isVideo,
     required this.isOutgoing,
     required this.phase,
+    this.transport = 'lan',
     this.durationSeconds = 0,
     this.isMuted = false,
     this.isCameraOff = false,
@@ -109,6 +110,7 @@ class ActiveCallSnapshot {
   final bool isVideo;
   final bool isOutgoing;
   final CallPhase phase;
+  final String transport; // 'lan' or 'internet'
   final int durationSeconds;
   final bool isMuted;
   final bool isCameraOff;
@@ -116,6 +118,7 @@ class ActiveCallSnapshot {
   final bool remoteVideoEnabled;
   final String? statusNote;
 
+  bool get isInternet => transport == 'internet';
   bool get isActive => phase != CallPhase.idle && phase != CallPhase.ended;
 
   String get formattedDuration {
@@ -143,6 +146,7 @@ class ActiveCallSnapshot {
 
   ActiveCallSnapshot copyWith({
     CallPhase? phase,
+    String? transport,
     int? durationSeconds,
     bool? isMuted,
     bool? isCameraOff,
@@ -160,6 +164,7 @@ class ActiveCallSnapshot {
       isVideo: isVideo,
       isOutgoing: isOutgoing,
       phase: phase ?? this.phase,
+      transport: transport ?? this.transport,
       durationSeconds: durationSeconds ?? this.durationSeconds,
       isMuted: isMuted ?? this.isMuted,
       isCameraOff: isCameraOff ?? this.isCameraOff,

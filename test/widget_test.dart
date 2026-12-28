@@ -137,6 +137,22 @@ void main() {
       expect(parsed.port, 45455);
       expect(parsed.name, 'Pixel 9');
       expect(parsed.id, 'BD-1234-5678-ABCD');
+      expect(parsed.hasIp, isTrue);
+
+      final internetOnly = parseConnectionCode(
+        'beamdrop://connect?id=bd12345678abcd&name=Remote+Phone&port=45454',
+      );
+      expect(internetOnly, isNotNull);
+      expect(internetOnly!.hasIp, isFalse);
+      expect(internetOnly.id, 'BD-1234-5678-ABCD');
+
+      final rawId = parseConnectionCode('bd 5e27 402e d11a');
+      expect(rawId, isNotNull);
+      expect(rawId!.id, 'BD-5E27-402E-D11A');
+      expect(normalizeDeviceId('5e27402ed11a'), 'BD-5E27-402E-D11A');
+      expect(isValidDeviceId('BD-5E27-402E-D11A'), isTrue);
+      expect(isValidDeviceId('BD-INVALID'), isFalse);
+
       expect(parseConnectionCode('https://example.com'), isNull);
     });
   });

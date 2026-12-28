@@ -140,7 +140,36 @@ class NativeBridge {
     return (await _method.invokeMethod<bool>('disconnectWifiDirect')) ?? false;
   }
 
-  Future<({bool ok, String? peerId, String? status, String? error})>
+  Future<({bool ok, PeerDevice? peer, String? transport, bool pending, String? error})>
+      connectByDeviceId({
+    required String deviceId,
+    String? name,
+  }) async {
+    try {
+      final map = await _method.invokeMapMethod<dynamic, dynamic>(
+        'connectByDeviceId',
+        {'deviceId': deviceId, 'name': name},
+      );
+      final rawPeer = map?['peer'];
+      return (
+        ok: (map?['ok'] as bool?) ?? false,
+        peer: rawPeer is Map ? PeerDevice.fromMap(rawPeer) : null,
+        transport: map?['transport'] as String?,
+        pending: (map?['pending'] as bool?) ?? false,
+        error: map?['error'] as String?,
+      );
+    } catch (e) {
+      return (
+        ok: false,
+        peer: null,
+        transport: null,
+        pending: false,
+        error: '$e',
+      );
+    }
+  }
+
+  Future<({bool ok, String? peerId, String? status, String? transport, String? error})>
       sendChatMessage({
     required String peerId,
     required String targetIp,
@@ -148,6 +177,7 @@ class NativeBridge {
     required String peerName,
     required String messageId,
     required String text,
+    String transport = 'lan',
   }) async {
     final map = await _method.invokeMapMethod<dynamic, dynamic>(
       'sendChatMessage',
@@ -158,17 +188,20 @@ class NativeBridge {
         'peerName': peerName,
         'messageId': messageId,
         'text': text,
+        'transport': transport,
       },
     );
     return (
       ok: (map?['ok'] as bool?) ?? false,
       peerId: map?['peerId'] as String?,
       status: map?['status'] as String?,
+      transport: map?['transport'] as String?,
       error: map?['error'] as String?,
     );
   }
 
   Future<bool> sendChatRead({
+    String peerId = '',
     required String targetIp,
     required int targetPort,
     required List<String> messageIds,
@@ -177,6 +210,7 @@ class NativeBridge {
       return (await _method.invokeMethod<bool>(
             'sendChatRead',
             {
+              'peerId': peerId,
               'targetIp': targetIp,
               'targetPort': targetPort,
               'messageIds': messageIds,
@@ -189,6 +223,7 @@ class NativeBridge {
   }
 
   Future<bool> sendChatTyping({
+    String peerId = '',
     required String targetIp,
     required int targetPort,
     required bool isTyping,
@@ -197,6 +232,7 @@ class NativeBridge {
       return (await _method.invokeMethod<bool>(
             'sendChatTyping',
             {
+              'peerId': peerId,
               'targetIp': targetIp,
               'targetPort': targetPort,
               'isTyping': isTyping,
@@ -516,14 +552,18 @@ class NativeBridge {
   }
 
   Future<bool> sendCallSignal({
+    String peerId = '',
     required String targetIp,
     required int targetPort,
+    String transport = 'lan',
     required String signalJson,
   }) async {
     try {
       final res = await _method.invokeMethod<bool>('sendCallSignal', {
+        'peerId': peerId,
         'targetIp': targetIp,
         'targetPort': targetPort,
+        'transport': transport,
         'signalJson': signalJson,
       });
       return res ?? false;

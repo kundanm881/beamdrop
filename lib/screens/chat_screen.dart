@@ -366,7 +366,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'Send messages, files, photos, or apps directly over local Wi-Fi or Wi-Fi Direct — no internet required.',
+                          'Send messages, voice/video calls, files, photos, or apps — locally over Wi-Fi/hotspot or over the internet via Device ID.',
                           textAlign: TextAlign.center,
                           style:
                               Theme.of(context).textTheme.bodySmall?.copyWith(

@@ -440,6 +440,14 @@ class BeamDropEngineHost(
                 result.success(batchId)
             }
 
+            "connectByDeviceId" -> {
+                val deviceIdArg = call.argument<String>("deviceId") ?: ""
+                val label = call.argument<String>("name")
+                runtime.connectByDeviceId(deviceIdArg, label) { res ->
+                    runOnMain { result.success(res) }
+                }
+            }
+
             "sendChatMessage" -> {
                 val peerId = call.argument<String>("peerId") ?: ""
                 val ip = call.argument<String>("targetIp") ?: ""
@@ -447,36 +455,31 @@ class BeamDropEngineHost(
                 val peerName = call.argument<String>("peerName") ?: ip
                 val messageId = call.argument<String>("messageId") ?: UUID.randomUUID().toString()
                 val text = call.argument<String>("text") ?: ""
-                val canonicalId = runtime.resolveCanonicalPeerId(peerId, ip, peerName, port)
+                val transport = call.argument<String>("transport") ?: if (ip.isEmpty() || ip == "0.0.0.0") "internet" else "lan"
+                val canonicalId = runtime.resolveCanonicalPeerId(peerId, ip, peerName, port, transport = transport)
                 runtime.markPeerConnected(canonicalId, ip)
-                transferEngine.sendChatMessage(ip, port, messageId, text) { ok, status, err ->
-                    runOnMain {
-                        result.success(
-                            mapOf(
-                                "ok" to ok,
-                                "peerId" to canonicalId,
-                                "status" to status,
-                                "error" to err
-                            )
-                        )
-                    }
+                runtime.sendChatMessageAuto(canonicalId, ip, port, peerName, messageId, text) { res ->
+                    val out = res.toMutableMap().apply { put("peerId", canonicalId) }
+                    runOnMain { result.success(out) }
                 }
             }
 
             "sendChatRead" -> {
+                val peerId = call.argument<String>("peerId") ?: ""
                 val ip = call.argument<String>("targetIp") ?: ""
                 val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
                 val ids = call.argument<List<String>>("messageIds") ?: emptyList()
-                transferEngine.sendChatRead(ip, port, ids) { ok ->
+                runtime.sendChatReadAuto(peerId, ip, port, ids) { ok ->
                     runOnMain { result.success(ok) }
                 }
             }
 
             "sendChatTyping" -> {
+                val peerId = call.argument<String>("peerId") ?: ""
                 val ip = call.argument<String>("targetIp") ?: ""
                 val port = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
                 val isTyping = call.argument<Boolean>("isTyping") ?: false
-                transferEngine.sendChatTyping(ip, port, isTyping) { ok ->
+                runtime.sendChatTypingAuto(peerId, ip, port, isTyping) { ok ->
                     runOnMain { result.success(ok) }
                 }
             }
@@ -589,10 +592,12 @@ class BeamDropEngineHost(
             }
 
             "sendCallSignal" -> {
+                val peerId = call.argument<String>("peerId") ?: ""
                 val targetIp = call.argument<String>("targetIp") ?: ""
                 val targetPort = call.argument<Int>("targetPort") ?: BeamProtocol.DEFAULT_PORT
+                val transport = call.argument<String>("transport") ?: ""
                 val signalJson = call.argument<String>("signalJson") ?: "{}"
-                transferEngine.sendCallSignal(targetIp, targetPort, signalJson) { ok ->
+                runtime.sendCallSignalAuto(peerId, targetIp, targetPort, transport, signalJson) { ok ->
                     runOnMain { result.success(ok) }
                 }
             }

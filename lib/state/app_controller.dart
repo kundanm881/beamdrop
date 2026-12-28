@@ -85,9 +85,11 @@ class AppController extends GetxController with WidgetsBindingObserver {
     super.onInit();
     WidgetsBinding.instance.addObserver(this);
     _callService = CallService(
-      sendSignal: (ip, port, signal) => _bridge.sendCallSignal(
+      sendSignal: (peerId, ip, port, transport, signal) => _bridge.sendCallSignal(
+        peerId: peerId,
         targetIp: ip,
         targetPort: port,
+        transport: transport,
         signalJson: jsonEncode(signal),
       ),
       requestCallPermissions: (isVideo) =>
@@ -228,17 +230,18 @@ class AppController extends GetxController with WidgetsBindingObserver {
 
       case 'peerInfo':
         final id = (event.data['deviceId'] as String?)?.trim() ?? '';
-        final ip = (event.data['localIp'] as String?)?.trim() ?? '';
-        final name = (event.data['name'] as String?)?.trim() ?? ip;
+        final ip = (event.data['localIp'] as String?)?.trim() ?? '0.0.0.0';
+        final name = (event.data['name'] as String?)?.trim() ?? (ip != '0.0.0.0' ? ip : id);
         final port = ((event.data['localPort'] as num?)?.toInt()) ?? 45454;
-        if (id.isNotEmpty && ip.isNotEmpty) {
+        final transport = (event.data['transport'] as String?)?.trim() ?? 'lan';
+        if (id.isNotEmpty) {
           _upsertKnownPeer(
             PeerDevice(
               id: id,
               name: name,
               ip: ip,
               port: port,
-              transport: 'lan',
+              transport: transport.isEmpty ? 'lan' : transport,
               status: 'connected',
               lastSeenMs: DateTime.now().millisecondsSinceEpoch,
             ),
@@ -321,6 +324,21 @@ class AppController extends GetxController with WidgetsBindingObserver {
         _ingestIncomingChatMessage(event.data);
         break;
 
+      case 'chatAck':
+        final ackPeerId = (event.data['peerId'] as String?)?.trim() ?? '';
+        final ackMsgId = (event.data['messageId'] as String?)?.trim() ?? '';
+        final ackStatus = (event.data['status'] as String?)?.trim() ?? 'received';
+        if (ackPeerId.isNotEmpty && ackMsgId.isNotEmpty) {
+          final list = List<ChatMessage>.from(chatMessagesByPeer[ackPeerId] ?? const []);
+          final idx = list.indexWhere((m) => m.id == ackMsgId);
+          if (idx >= 0 && list[idx].status != 'read') {
+            list[idx] = list[idx].copyWith(status: ackStatus, error: null);
+            chatMessagesByPeer[ackPeerId] = list;
+            chatMessagesByPeer.refresh();
+          }
+        }
+        break;
+
       case 'chatRead':
         final peerId = (event.data['peerId'] as String?)?.trim() ??
             (event.data['peerIp'] as String?)?.trim() ??
@@ -361,13 +379,13 @@ class AppController extends GetxController with WidgetsBindingObserver {
         final peerId = (event.data['peerId'] as String?)?.trim() ??
             (event.data['peerIp'] as String?)?.trim() ??
             '';
-        final peerIp = (event.data['peerIp'] as String?)?.trim() ?? '';
+        final peerIp = (event.data['peerIp'] as String?)?.trim() ?? '0.0.0.0';
         final peerName = (event.data['peerName'] as String?) ?? peerIp;
         final peerPort = ((event.data['peerPort'] as num?)?.toInt()) ?? 45454;
         final peerStunPort = ((event.data['peerStunPort'] as num?)?.toInt()) ?? 0;
+        final transport = (event.data['transport'] as String?)?.trim() ?? 'lan';
         final rawJson = event.data['signalJson'] as String?;
         if (peerId.isNotEmpty &&
-            peerIp.isNotEmpty &&
             rawJson != null &&
             rawJson.isNotEmpty) {
           try {
@@ -378,7 +396,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
                 name: peerName,
                 ip: peerIp,
                 port: peerPort,
-                transport: 'lan',
+                transport: transport.isEmpty ? 'lan' : transport,
                 status: 'connected',
               ),
             );
@@ -388,6 +406,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
               peerName: peerName,
               peerPort: peerPort,
               peerStunPort: peerStunPort,
+              transport: transport.isEmpty ? 'lan' : transport,
               signal: sig,
             );
           } catch (_) {}
@@ -611,10 +630,25 @@ class AppController extends GetxController with WidgetsBindingObserver {
 
   String peerDisplayStatus(PeerDevice peer) {
     final live = livePeerFor(peer);
+    if (live.isInternet) {
+      return live.status == 'connected'
+          ? 'Internet · Connected'
+          : 'Internet · Ready';
+    }
     final prefix = live.transport == 'wifi_direct' ? 'Wi-Fi Direct' : 'Local';
     return live.status == 'connected'
         ? '$prefix · Connected'
         : '$prefix · ${live.ip}';
+  }
+
+  Future<({bool ok, PeerDevice? peer, String? transport, bool pending, String? error})>
+      connectByDeviceId(String deviceId, {String? name}) async {
+    final res = await _bridge.connectByDeviceId(deviceId: deviceId, name: name);
+    final peer = res.peer;
+    if (res.ok && peer != null) {
+      _upsertKnownPeer(peer);
+    }
+    return res;
   }
 
   // ─── Installed Apps & Thumbnails (handled in Kotlin) ─────────────────────
@@ -907,7 +941,15 @@ class AppController extends GetxController with WidgetsBindingObserver {
         );
       }
     }
-    final list = map.values.toList();
+    // Deduplicate legacy IP-keyed entries when a permanent BD- Device ID peer
+    // exists for the same local IP address.
+    final permanentIps = <String>{
+      for (final p in map.values)
+        if (p.id.startsWith('BD-') && p.hasLocalIp) p.ip,
+    };
+    final list = map.values
+        .where((p) => p.id.startsWith('BD-') || !permanentIps.contains(p.ip))
+        .toList();
     list.sort((a, b) {
       final ta = lastActivityForPeer(a).timestampMs;
       final tb = lastActivityForPeer(b).timestampMs;
@@ -1039,8 +1081,13 @@ class AppController extends GetxController with WidgetsBindingObserver {
         peerName: peer.name,
         messageId: msg.id,
         text: msg.text,
+        transport: peer.transport,
       );
       if (res.ok) {
+        final route = res.transport;
+        if (route != null && route.isNotEmpty && route != peer.transport) {
+          _upsertKnownPeer(peer.copyWith(transport: route, status: 'connected'));
+        }
         _updateChatMessage(
           peer.id,
           msg.copyWith(status: res.status ?? 'received', error: null),
@@ -1060,6 +1107,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
     final live = livePeerFor(peer);
     if (!live.canSendDirectly) return;
     await _bridge.sendChatTyping(
+      peerId: live.id,
       targetIp: live.ip,
       targetPort: live.port,
       isTyping: isTyping,
@@ -1099,6 +1147,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
     if (msg.id.isEmpty || msg.peerId.isEmpty) return;
     final list = chatMessagesByPeer[msg.peerId] ?? const [];
     if (list.any((e) => e.id == msg.id)) return;
+    final transport = (data['transport'] as String?)?.trim() ?? 'lan';
 
     _upsertKnownPeer(
       PeerDevice(
@@ -1106,7 +1155,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
         name: msg.peerName,
         ip: msg.peerIp,
         port: msg.peerPort,
-        transport: 'lan',
+        transport: transport.isEmpty ? 'lan' : transport,
         status: 'connected',
         lastSeenMs: msg.timestampMs,
       ),
@@ -1121,7 +1170,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
           name: msg.peerName,
           ip: msg.peerIp,
           port: msg.peerPort,
-          transport: 'lan',
+          transport: transport.isEmpty ? 'lan' : transport,
         ),
       )));
     } else {
@@ -1138,6 +1187,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
     if (unreadIds.isEmpty || !peer.canSendDirectly) return;
     _sentReadIds.addAll(unreadIds);
     await _bridge.sendChatRead(
+      peerId: peer.id,
       targetIp: peer.ip,
       targetPort: peer.port,
       messageIds: unreadIds,
@@ -1271,6 +1321,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
     required String peerName,
     required int peerPort,
     required int peerStunPort,
+    required String transport,
     required Map<String, dynamic> signal,
   }) {
     final kind = (signal['kind'] as String?) ?? '';
@@ -1281,6 +1332,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
             peerIp: peerIp,
             peerName: peerName,
             peerPort: peerPort,
+            transport: transport,
             peerStunPort: peerStunPort,
             signal: signal,
           )

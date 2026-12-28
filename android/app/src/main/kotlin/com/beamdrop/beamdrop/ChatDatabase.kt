@@ -86,13 +86,17 @@ class ChatDatabase(context: Context) :
     ) {
         val cleanId = deviceId.trim()
         val cleanIp = BeamProtocol.normalizeIp(ip)
-        if (cleanId.isEmpty() || cleanIp.isEmpty() || cleanIp == "0.0.0.0") return
+        val cleanTransport = transport.ifBlank { "lan" }
+        val isInternet = cleanTransport == "internet"
+        if (cleanId.isEmpty()) return
+        if (!isInternet && (cleanIp.isEmpty() || cleanIp == "0.0.0.0")) return
+        val storedIp = if (cleanIp.isEmpty()) "0.0.0.0" else cleanIp
         val values = ContentValues().apply {
             put("device_id", cleanId)
-            put("name", name.trim().ifEmpty { cleanIp })
-            put("ip", cleanIp)
+            put("name", name.trim().ifEmpty { if (storedIp != "0.0.0.0") storedIp else cleanId })
+            put("ip", storedIp)
             put("port", if (port in 1..65535) port else BeamProtocol.DEFAULT_PORT)
-            put("transport", transport.ifBlank { "lan" })
+            put("transport", cleanTransport)
             put("last_seen_ms", lastSeenMs)
         }
         writableDatabase.insertWithOnConflict(

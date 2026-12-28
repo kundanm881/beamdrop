@@ -191,13 +191,15 @@ class PeerDevice {
   final String name;
   final String ip;
   final int port;
-  final String transport; // 'lan', 'wifi_direct', 'manual'
+  final String transport; // 'lan', 'wifi_direct', 'manual', 'internet'
   final String? deviceAddress;
   final String status;
   final int lastSeenMs;
   final bool isGroupOwner;
 
-  bool get canSendDirectly => ip.isNotEmpty && ip != '0.0.0.0';
+  bool get isInternet => transport == 'internet';
+  bool get hasLocalIp => ip.isNotEmpty && ip != '0.0.0.0';
+  bool get canSendDirectly => hasLocalIp || isInternet || id.startsWith('BD-');
 
   PeerDevice copyWith({
     String? id,

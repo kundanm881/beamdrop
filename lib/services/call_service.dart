@@ -22,8 +22,10 @@ class CallService {
   });
 
   final Future<bool> Function(
+    String peerId,
     String peerIp,
     int peerPort,
+    String transport,
     Map<String, dynamic> signal,
   ) sendSignal;
   final Future<bool> Function(bool isVideo) requestCallPermissions;
@@ -103,6 +105,7 @@ class CallService {
 
     _resetCallInternals();
     final callId = _newCallId();
+    final transport = peer.isInternet ? 'internet' : 'lan';
     activeCall.value = ActiveCallSnapshot(
       callId: callId,
       peerId: peer.id,
@@ -112,6 +115,7 @@ class CallService {
       isVideo: isVideo,
       isOutgoing: true,
       phase: CallPhase.outgoingRinging,
+      transport: transport,
       isSpeakerOn: isVideo,
     );
 
@@ -120,7 +124,7 @@ class CallService {
       await _acquireLocalMedia(isVideo: isVideo);
       await Helper.setSpeakerphoneOn(isVideo);
 
-      final sent = await sendSignal(peer.ip, peer.port, {
+      final sent = await sendSignal(peer.id, peer.ip, peer.port, transport, {
         'kind': 'invite',
         'callId': callId,
         'isVideo': isVideo,
@@ -149,7 +153,7 @@ class CallService {
 
     final granted = await requestCallPermissions(call.isVideo);
     if (!granted) {
-      await sendSignal(call.peerIp, call.peerPort, {
+      await sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'decline',
         'callId': call.callId,
       });
@@ -163,13 +167,13 @@ class CallService {
       await _ensureRenderers();
       await _acquireLocalMedia(isVideo: call.isVideo);
       await Helper.setSpeakerphoneOn(call.isVideo);
-      await sendSignal(call.peerIp, call.peerPort, {
+      await sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'accept',
         'callId': call.callId,
       });
     } catch (e) {
       debugPrint('[Call] Failed to accept call: $e');
-      await sendSignal(call.peerIp, call.peerPort, {
+      await sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'end',
         'callId': call.callId,
       });
@@ -182,7 +186,7 @@ class CallService {
     if (call == null || !call.isActive) return;
     onCancelIncomingNotification();
     unawaited(
-      sendSignal(call.peerIp, call.peerPort, {
+      sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'decline',
         'callId': call.callId,
       }),
@@ -195,7 +199,7 @@ class CallService {
     if (call == null || !call.isActive) return;
     onCancelIncomingNotification();
     unawaited(
-      sendSignal(call.peerIp, call.peerPort, {
+      sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'end',
         'callId': call.callId,
       }),
@@ -225,7 +229,7 @@ class CallService {
     }
     activeCall.value = call.copyWith(isCameraOff: nextOff);
     unawaited(
-      sendSignal(call.peerIp, call.peerPort, {
+      sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'video_state',
         'callId': call.callId,
         'enabled': !nextOff,
@@ -258,6 +262,7 @@ class CallService {
     required String peerIp,
     required String peerName,
     required int peerPort,
+    String transport = 'lan',
     int peerStunPort = 0,
     required Map<String, dynamic> signal,
   }) async {
@@ -273,7 +278,7 @@ class CallService {
         if (current != null && current.isActive) {
           if (current.callId == callId) return;
           unawaited(
-            sendSignal(peerIp, peerPort, {'kind': 'busy', 'callId': callId}),
+            sendSignal(peerId, peerIp, peerPort, transport, {'kind': 'busy', 'callId': callId}),
           );
           onCallEvent(
             peerId,
@@ -300,6 +305,7 @@ class CallService {
           isVideo: isVideo,
           isOutgoing: false,
           phase: CallPhase.incomingRinging,
+          transport: transport,
           remoteVideoEnabled: isVideo,
           isSpeakerOn: isVideo,
         );
@@ -429,18 +435,24 @@ class CallService {
     } catch (e) {
       debugPrint('[Call] WebRTC.initialize warning: $e');
     }
+    final iceServers = call.isInternet
+        ? <Map<String, dynamic>>[
+            {'urls': 'stun:stun.l.google.com:19302'},
+            {'urls': 'stun:stun1.l.google.com:19302'},
+          ]
+        : (_remoteStunPort > 0 && call.peerIp.isNotEmpty && call.peerIp != '0.0.0.0'
+            ? <Map<String, dynamic>>[
+                {'urls': 'stun:${call.peerIp}:$_remoteStunPort'},
+              ]
+            : <Map<String, dynamic>>[]);
     final iceConfig = <String, dynamic>{
-      'iceServers': _remoteStunPort > 0
-          ? [
-              {'urls': 'stun:${call.peerIp}:$_remoteStunPort'},
-            ]
-          : <Map<String, dynamic>>[],
+      'iceServers': iceServers,
       'iceTransportPolicy': 'all',
       'candidateNetworkPolicy': 'all',
     };
     debugPrint(
-      '[Call] creating PC peer=${call.peerIp}:${call.peerPort} '
-      'hotspotOk=$hotspotOk remoteStunPort=$_remoteStunPort '
+      '[Call] creating PC peer=${call.peerId} (${call.peerIp}:${call.peerPort}) '
+      'transport=${call.transport} hotspotOk=$hotspotOk remoteStunPort=$_remoteStunPort '
       'video=${call.isVideo}',
     );
     final pc = await createPeerConnection(iceConfig);
@@ -464,7 +476,7 @@ class CallService {
       }
       debugPrint('[Call] local ICE: $c');
       unawaited(
-        sendSignal(call.peerIp, call.peerPort, {
+        sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
           'kind': 'ice',
           'callId': call.callId,
           'candidate': c,
@@ -514,7 +526,7 @@ class CallService {
           break;
         case RTCIceConnectionState.RTCIceConnectionStateFailed:
           unawaited(
-            sendSignal(call.peerIp, call.peerPort, {
+            sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
               'kind': 'end',
               'callId': call.callId,
             }),
@@ -549,7 +561,7 @@ class CallService {
           break;
         case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
           unawaited(
-            sendSignal(call.peerIp, call.peerPort, {
+            sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
               'kind': 'end',
               'callId': call.callId,
             }),
@@ -577,7 +589,7 @@ class CallService {
         'offerToReceiveVideo': call.isVideo,
       });
       await pc.setLocalDescription(offer);
-      final sent = await sendSignal(call.peerIp, call.peerPort, {
+      final sent = await sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'offer',
         'callId': call.callId,
         'sdp': offer.sdp,
@@ -605,7 +617,7 @@ class CallService {
         'offerToReceiveVideo': call.isVideo,
       });
       await pc.setLocalDescription(answer);
-      await sendSignal(call.peerIp, call.peerPort, {
+      await sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
         'kind': 'answer',
         'callId': call.callId,
         'sdp': answer.sdp,
@@ -654,7 +666,7 @@ class CallService {
       onCancelIncomingNotification();
       if (isOutgoing) {
         unawaited(
-          sendSignal(call.peerIp, call.peerPort, {
+          sendSignal(call.peerId, call.peerIp, call.peerPort, call.transport, {
             'kind': 'end',
             'callId': call.callId,
           }),

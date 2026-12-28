@@ -82,6 +82,40 @@ object BeamProtocol {
         return resolved
     }
 
+    private val DEVICE_ID_REGEX = Regex("^BD-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")
+
+    /**
+     * Normalizes a user-entered Device ID into `BD-XXXX-XXXX-XXXX` uppercase form.
+     * Accepts raw hex with or without `BD-` prefix, spaces, or dashes.
+     * Returns empty string when invalid.
+     */
+    fun normalizeDeviceId(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val alnum = raw.trim().uppercase(Locale.ROOT).replace(Regex("[^0-9A-F]"), "")
+        val hex = if (raw.trim().uppercase(Locale.ROOT).startsWith("BD") && alnum.length == 14 && alnum.startsWith("BD")) {
+            alnum.substring(2)
+        } else if (alnum.length == 12) {
+            alnum
+        } else {
+            return ""
+        }
+        if (hex.length != 12) return ""
+        return "BD-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}"
+    }
+
+    fun isValidDeviceId(raw: String?): Boolean {
+        val normalized = normalizeDeviceId(raw)
+        return normalized.isNotEmpty() && DEVICE_ID_REGEX.matches(normalized)
+    }
+
+    /** Computes a deterministic, non-reversible rendezvous topic for a Device ID. */
+    fun topicForDeviceId(deviceId: String): String {
+        val normalized = normalizeDeviceId(deviceId).ifEmpty { deviceId.trim().uppercase(Locale.ROOT) }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("beamdrop:v2:rendezvous:$normalized".toByteArray(Charsets.UTF_8))
+        return "bd2_" + digest.joinToString("") { "%02x".format(it) }.take(20)
+    }
+
     fun getLocalIpv4Addresses(): List<Map<String, String>> {
         val results = mutableListOf<Map<String, String>>()
         try {

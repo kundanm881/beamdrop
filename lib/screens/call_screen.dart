@@ -93,18 +93,20 @@ class _CallScreenState extends State<CallScreen>
                                     color: Colors.white.withValues(alpha: 0.14),
                                     borderRadius: BorderRadius.circular(999),
                                   ),
-                                  child: const Row(
+                                  child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(
-                                        Icons.wifi_rounded,
+                                        call.isInternet
+                                            ? Icons.public_rounded
+                                            : Icons.wifi_rounded,
                                         size: 14,
                                         color: Colors.white70,
                                       ),
-                                      SizedBox(width: 5),
+                                      const SizedBox(width: 5),
                                       Text(
-                                        'Local',
-                                        style: TextStyle(
+                                        call.isInternet ? 'Internet' : 'Local',
+                                        style: const TextStyle(
                                           color: Colors.white,
                                           fontSize: 12,
                                           fontWeight: FontWeight.w600,
