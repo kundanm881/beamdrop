@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
-import 'package:flutter_webrtc/flutter_webrtc.dart' show RTCVideoRenderer;
+import 'package:flutter_webrtc/flutter_webrtc.dart' show RTCVideoRenderer, WebRTC;
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
@@ -382,6 +382,15 @@ class AppController extends GetxController with WidgetsBindingObserver {
       if (pairedPeers.isNotEmpty) {
         unawaited(_reevaluateAllRoutes());
       }
+      // Patch libwebrtc's PeerConnectionFactory with disableNetworkMonitor=true
+      // before any PeerConnection or MediaStream is created so SoftAP/hotspot
+      // calls and internet sessions always share a single patched factory.
+      try {
+        await WebRTC.initialize();
+        await _bridge.enableWebRtcHotspotMode();
+      } catch (_) {
+        // Ignore on unsupported/test platforms.
+      }
       // Keep WebRTC peering ON by default so this device is immediately
       // reachable on its persistent 8-digit code without tapping Start.
       if (info.internetCode.isNotEmpty) {
@@ -585,6 +594,8 @@ class AppController extends GetxController with WidgetsBindingObserver {
         final peerIp = (event.data['peerIp'] as String?)?.trim() ?? '';
         final peerName = (event.data['peerName'] as String?) ?? peerIp;
         final peerPort = ((event.data['peerPort'] as num?)?.toInt()) ?? 45454;
+        final peerStunPort =
+            ((event.data['peerStunPort'] as num?)?.toInt()) ?? 0;
         final rawJson = event.data['signalJson'] as String?;
         if (peerIp.isNotEmpty && rawJson != null && rawJson.isNotEmpty) {
           try {
@@ -596,6 +607,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
               sig,
               transport: 'local',
               rawIp: peerIp,
+              peerStunPort: peerStunPort,
             );
           } catch (_) {}
         }
@@ -2600,22 +2612,59 @@ class AppController extends GetxController with WidgetsBindingObserver {
     PeerDevice peer, {
     required bool isVideo,
   }) async {
-    final live = livePeerFor(peer);
+    var live = livePeerFor(peer);
+    // If paired route is currently internet, do a quick probe on any known
+    // local IP so hotspot/LAN calls don't mistakenly route over the internet.
+    if (live.transport == 'internet') {
+      final canonical = canonicalPeerKeyFor(peer.ip);
+      final paired = pairedPeers[canonical] ?? _findPairedPeer(ip: peer.ip);
+      final localIp = paired?.localIp;
+      final localPort = (paired != null && paired.localPort > 0)
+          ? paired.localPort
+          : 45454;
+      final isCgnat = localIp != null &&
+          (localIp.startsWith('100.') || localIp.startsWith('192.0.0.'));
+      if (localIp != null &&
+          localIp.isNotEmpty &&
+          localIp != '0.0.0.0' &&
+          !isCgnat) {
+        final reachable = await _bridge.probeTcpPeer(
+          ip: localIp,
+          port: localPort,
+          timeoutMs: 700,
+        );
+        if (reachable) {
+          live = PeerDevice(
+            id: live.id,
+            name: live.name,
+            ip: localIp,
+            port: localPort,
+            transport: 'lan',
+            status: 'connected',
+            lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+          );
+        }
+      }
+    }
     if (!live.canSendDirectly) return;
     final transport = live.transport == 'internet' ? 'internet' : 'local';
+    final callId = _callService.newCallId();
     _rememberChatPeer(live.ip, live.name, live.port);
-    // Pre-pin the originating route for this call before sending `invite`.
-    final started = await _callService.startCall(live, isVideo: isVideo);
+    // Pre-pin the originating route BEFORE sending `invite`.
+    _callRoutes[callId] = (
+      transport: transport,
+      ip: live.ip,
+      port: live.port > 0 ? live.port : 45454,
+    );
+    final started = await _callService.startCall(
+      live,
+      isVideo: isVideo,
+      callId: callId,
+    );
     if (started) {
-      final callId = _callService.activeCall.value?.callId;
-      if (callId != null && callId.isNotEmpty) {
-        _callRoutes[callId] = (
-          transport: transport,
-          ip: live.ip,
-          port: live.port > 0 ? live.port : 45454,
-        );
-      }
       _openCallScreenIfNeeded();
+    } else {
+      _callRoutes.remove(callId);
     }
   }
 
@@ -2724,6 +2773,7 @@ class AppController extends GetxController with WidgetsBindingObserver {
     Map<String, dynamic> signal, {
     required String transport,
     required String rawIp,
+    int peerStunPort = 0,
   }) {
     final callId = (signal['callId'] as String?) ?? '';
     final kind = (signal['kind'] as String?) ?? '';
@@ -2746,6 +2796,8 @@ class AppController extends GetxController with WidgetsBindingObserver {
             peerName: betterName,
             peerPort: peerPort,
             transport: transport,
+            localIp: transport == 'local' ? rawIp : null,
+            peerStunPort: peerStunPort,
             signal: signal,
           )
           .then((_) {

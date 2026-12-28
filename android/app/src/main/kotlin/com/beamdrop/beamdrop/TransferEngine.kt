@@ -46,7 +46,8 @@ class TransferEngine(
     private val isPeerConnected: (String, String?) -> Boolean = { _, _ -> false }
 ) {
     private val executor = Executors.newCachedThreadPool()
-    private val callSignalExecutor = Executors.newSingleThreadExecutor()
+    private val callSignalExecutor = Executors.newFixedThreadPool(4)
+    private val localStunServer = LocalStunServer()
     private val isRunning = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     var listeningPort: Int = BeamProtocol.DEFAULT_PORT
@@ -737,12 +738,14 @@ class TransferEngine(
             onResult(false)
             return
         }
+        val stunPort = localStunServer.ensureStarted()
         val payload = JSONObject().apply {
             put("version", BeamProtocol.PROTOCOL_VERSION)
             put("type", "call_signal")
             put("senderId", deviceId)
             put("senderName", deviceName)
             put("senderPort", listeningPort)
+            if (stunPort > 0) put("senderStunPort", stunPort)
             put("signal", JSONObject(signalJson))
         }
         sendChatFrame(
@@ -1109,14 +1112,17 @@ class TransferEngine(
     ) {
         val remoteName = manifest.optString("senderName", "").trim().ifEmpty { senderIp }
         val remotePort = manifest.optInt("senderPort", BeamProtocol.DEFAULT_PORT)
+        val remoteStunPort = manifest.optInt("senderStunPort", 0)
+        val localStunPort = localStunServer.ensureStarted()
         val signalObj = manifest.optJSONObject("signal")
         writeJsonFrame(out, JSONObject().apply {
             put("ok", true)
+            if (localStunPort > 0) put("senderStunPort", localStunPort)
         })
         if (signalObj == null) return
         android.util.Log.d(
             "BeamDropCall",
-            "recv callSignal kind=${signalObj.optString("kind")} from $senderIp:$remotePort"
+            "recv callSignal kind=${signalObj.optString("kind")} from $senderIp:$remotePort (stun=$remoteStunPort)"
         )
         onEvent(
             "callSignal",
@@ -1124,6 +1130,7 @@ class TransferEngine(
                 "peerIp" to senderIp,
                 "peerName" to remoteName,
                 "peerPort" to remotePort,
+                "peerStunPort" to remoteStunPort,
                 "signalJson" to signalObj.toString()
             )
         )
@@ -1604,6 +1611,7 @@ class TransferEngine(
 
     fun destroy() {
         stopServer()
+        localStunServer.stop()
         executor.shutdownNow()
         callSignalExecutor.shutdownNow()
     }

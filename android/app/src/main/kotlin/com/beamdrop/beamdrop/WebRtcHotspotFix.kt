@@ -22,18 +22,28 @@ object WebRtcHotspotFix {
     @Volatile
     private var patchedFactoryRef: Int = 0
 
+    @Synchronized
     fun applyIfNeeded(): Boolean {
         return try {
-            val plugin = FlutterWebRTCPlugin.sharedSingleton ?: return false
+            val plugin = FlutterWebRTCPlugin.sharedSingleton ?: run {
+                Log.w(TAG, "WebRtcHotspotFix: FlutterWebRTCPlugin.sharedSingleton is null")
+                return false
+            }
             val handlerField = plugin.javaClass.getDeclaredField("methodCallHandler").apply {
                 isAccessible = true
             }
-            val handler = handlerField.get(plugin) ?: return false
+            val handler = handlerField.get(plugin) ?: run {
+                Log.w(TAG, "WebRtcHotspotFix: methodCallHandler is null")
+                return false
+            }
 
             val factoryField = handler.javaClass.getDeclaredField("mFactory").apply {
                 isAccessible = true
             }
-            val currentFactory = factoryField.get(handler) ?: return false
+            val currentFactory = factoryField.get(handler) ?: run {
+                Log.w(TAG, "WebRtcHotspotFix: mFactory not initialized yet")
+                return false
+            }
 
             val identity = System.identityHashCode(currentFactory)
             if (identity == patchedFactoryRef) {
@@ -72,19 +82,23 @@ object WebRtcHotspotFix {
                     .invoke(builder, videoDecoderFactory)
             }
 
-            val apcField = handler.javaClass.getDeclaredField("audioProcessingController").apply {
-                isAccessible = true
-            }
-            val apc = apcField.get(handler)
-            if (apc != null) {
-                val extField = apc.javaClass.getField("externalAudioProcessingFactory")
-                val extFactory = extField.get(apc)
-                if (extFactory != null) {
-                    val apfInterface = Class.forName("org.webrtc.AudioProcessingFactory")
-                    builderClass
-                        .getMethod("setAudioProcessingFactory", apfInterface)
-                        .invoke(builder, extFactory)
+            try {
+                val apcField = handler.javaClass.getDeclaredField("audioProcessingController").apply {
+                    isAccessible = true
                 }
+                val apc = apcField.get(handler)
+                if (apc != null) {
+                    val extField = apc.javaClass.getField("externalAudioProcessingFactory")
+                    val extFactory = extField.get(apc)
+                    if (extFactory != null) {
+                        val apfInterface = Class.forName("org.webrtc.AudioProcessingFactory")
+                        builderClass
+                            .getMethod("setAudioProcessingFactory", apfInterface)
+                            .invoke(builder, extFactory)
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "WebRtcHotspotFix: skipped setAudioProcessingFactory: ${e.message}")
             }
 
             val admField = handler.javaClass.getDeclaredField("audioDeviceModule").apply {
