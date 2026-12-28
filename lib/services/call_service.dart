@@ -69,6 +69,13 @@ class CallService {
   bool get isCallActive => activeCall.value?.isActive ?? false;
 
   Future<void> _ensureRenderers() async {
+    final hotspotOk = await ensureHotspotMode();
+    debugPrint('[Call] pre-init hotspotOk=$hotspotOk');
+    try {
+      await WebRTC.initialize();
+    } catch (e) {
+      debugPrint('[Call] WebRTC.initialize warning: $e');
+    }
     if (_renderersInitialized) return;
     await localRenderer.initialize();
     await remoteRenderer.initialize();
@@ -416,7 +423,12 @@ class CallService {
   Future<RTCPeerConnection> _createMediaPeerConnection(
     ActiveCallSnapshot call,
   ) async {
-    await ensureHotspotMode();
+    final hotspotOk = await ensureHotspotMode();
+    try {
+      await WebRTC.initialize();
+    } catch (e) {
+      debugPrint('[Call] WebRTC.initialize warning: $e');
+    }
     final iceConfig = <String, dynamic>{
       'iceServers': _remoteStunPort > 0
           ? [
@@ -426,6 +438,11 @@ class CallService {
       'iceTransportPolicy': 'all',
       'candidateNetworkPolicy': 'all',
     };
+    debugPrint(
+      '[Call] creating PC peer=${call.peerIp}:${call.peerPort} '
+      'hotspotOk=$hotspotOk remoteStunPort=$_remoteStunPort '
+      'video=${call.isVideo}',
+    );
     final pc = await createPeerConnection(iceConfig);
     _pc = pc;
     _remoteDescSet = false;
@@ -438,10 +455,14 @@ class CallService {
     }
 
     pc.onIceCandidate = (candidate) {
+      if (_finalized) return;
       final c = candidate.candidate;
       if (c == null || c.isEmpty) return;
       final active = activeCall.value;
-      if (active == null || active.callId != call.callId) return;
+      if (active == null || !active.isActive || active.callId != call.callId) {
+        return;
+      }
+      debugPrint('[Call] local ICE: $c');
       unawaited(
         sendSignal(call.peerIp, call.peerPort, {
           'kind': 'ice',
@@ -453,13 +474,20 @@ class CallService {
       );
     };
 
+    pc.onIceGatheringState = (state) {
+      debugPrint('[Call] iceGatheringState=$state');
+    };
+
     pc.onTrack = (event) {
+      if (_finalized) return;
+      debugPrint('[Call] onTrack kind=${event.track.kind} streams=${event.streams.length}');
       if (event.streams.isNotEmpty) {
         _remoteStream = event.streams.first;
         remoteRenderer.srcObject = _remoteStream;
         hasRemoteStream.value = true;
         final current = activeCall.value;
         if (current != null &&
+            current.isActive &&
             current.callId == call.callId &&
             event.track.kind == 'video') {
           activeCall.value = current.copyWith(remoteVideoEnabled: true);
@@ -468,19 +496,29 @@ class CallService {
     };
 
     pc.onIceConnectionState = (state) {
+      debugPrint('[Call] iceConnectionState=$state');
+      if (_finalized) return;
       final current = activeCall.value;
-      if (current == null || current.callId != call.callId) return;
+      if (current == null || !current.isActive || current.callId != call.callId) {
+        return;
+      }
       switch (state) {
         case RTCIceConnectionState.RTCIceConnectionStateConnected:
         case RTCIceConnectionState.RTCIceConnectionStateCompleted:
           _onCallConnected();
           break;
         case RTCIceConnectionState.RTCIceConnectionStateDisconnected:
-          if (_connectedAt != null) {
+          if (_connectedAt != null && !_finalized) {
             activeCall.value = current.copyWith(phase: CallPhase.reconnecting);
           }
           break;
         case RTCIceConnectionState.RTCIceConnectionStateFailed:
+          unawaited(
+            sendSignal(call.peerIp, call.peerPort, {
+              'kind': 'end',
+              'callId': call.callId,
+            }),
+          );
           unawaited(
             _finishCall(
               outcome: _connectedAt != null ? 'answered' : 'failed',
@@ -494,18 +532,28 @@ class CallService {
     };
 
     pc.onConnectionState = (state) {
+      debugPrint('[Call] connectionState=$state');
+      if (_finalized) return;
       final current = activeCall.value;
-      if (current == null || current.callId != call.callId) return;
+      if (current == null || !current.isActive || current.callId != call.callId) {
+        return;
+      }
       switch (state) {
         case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
           _onCallConnected();
           break;
         case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
-          if (_connectedAt != null) {
+          if (_connectedAt != null && !_finalized) {
             activeCall.value = current.copyWith(phase: CallPhase.reconnecting);
           }
           break;
         case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
+          unawaited(
+            sendSignal(call.peerIp, call.peerPort, {
+              'kind': 'end',
+              'callId': call.callId,
+            }),
+          );
           unawaited(
             _finishCall(
               outcome: _connectedAt != null ? 'answered' : 'failed',
@@ -656,14 +704,14 @@ class CallService {
       );
     }
 
-    await _cleanupMedia();
-
     _endedDismissTimer?.cancel();
     _endedDismissTimer = Timer(const Duration(milliseconds: 900), () {
-      if (activeCall.value?.phase == CallPhase.ended) {
+      if (_finalized) {
         activeCall.value = null;
       }
     });
+
+    await _cleanupMedia();
   }
 
   void _resetCallInternals() {
@@ -683,29 +731,36 @@ class CallService {
   Future<void> _cleanupMedia() async {
     hasLocalStream.value = false;
     hasRemoteStream.value = false;
+    final local = _localStream;
+    final pc = _pc;
+    _localStream = null;
+    _remoteStream = null;
+    _pc = null;
+
     try {
       if (_renderersInitialized) {
         localRenderer.srcObject = null;
         remoteRenderer.srcObject = null;
       }
     } catch (_) {}
-    try {
-      for (final t in _localStream?.getTracks() ?? const <MediaStreamTrack>[]) {
-        await t.stop();
+    if (local != null) {
+      for (final t in local.getTracks()) {
+        try {
+          await t.stop().timeout(const Duration(milliseconds: 1200));
+        } catch (_) {}
       }
-      await _localStream?.dispose();
-    } catch (_) {}
-    _localStream = null;
+      try {
+        await local.dispose().timeout(const Duration(milliseconds: 1200));
+      } catch (_) {}
+    }
+    if (pc != null) {
+      try {
+        await pc.close().timeout(const Duration(milliseconds: 1800));
+      } catch (_) {}
+    }
     try {
-      await _remoteStream?.dispose();
-    } catch (_) {}
-    _remoteStream = null;
-    try {
-      await _pc?.close();
-    } catch (_) {}
-    _pc = null;
-    try {
-      await Helper.setSpeakerphoneOn(false);
+      await Helper.setSpeakerphoneOn(false)
+          .timeout(const Duration(milliseconds: 800));
     } catch (_) {}
   }
 

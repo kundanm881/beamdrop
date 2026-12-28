@@ -46,7 +46,7 @@ class TransferEngine(
     private val isPeerConnected: (String, String?) -> Boolean = { _, _ -> false }
 ) {
     private val executor = Executors.newCachedThreadPool()
-    private val callSignalExecutor = Executors.newFixedThreadPool(4)
+    private val callSignalExecutor = Executors.newSingleThreadExecutor()
     private val localStunServer = LocalStunServer()
     private val isRunning = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null

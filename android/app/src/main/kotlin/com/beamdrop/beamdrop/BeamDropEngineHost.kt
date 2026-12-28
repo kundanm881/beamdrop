@@ -625,7 +625,11 @@ class BeamDropEngineHost(
             }
 
             "enableWebRtcHotspotMode" -> {
-                val applied = WebRtcHotspotFix.applyIfNeeded()
+                val engine = FlutterEngineCache.getInstance().get(ENGINE_ID)
+                val plugin = engine?.plugins?.get(
+                    com.cloudwebrtc.webrtc.FlutterWebRTCPlugin::class.java
+                ) as? com.cloudwebrtc.webrtc.FlutterWebRTCPlugin
+                val applied = WebRtcHotspotFix.applyIfNeeded(plugin)
                 result.success(applied)
             }
 
